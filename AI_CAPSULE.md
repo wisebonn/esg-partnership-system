@@ -1,134 +1,196 @@
-EPAS — Handoff Capsule v13
+📦 THE ESG PLATFORM CAPSULE (Master Handoff)
+Purpose: This document is the absolute source of truth for the Davis & Shirtliff (Dayliff) ESG & Partnerships Platform. If you (or a future AI assistant) need to add features, fix bugs, or upgrade the system, read this first. It contains the architecture, the strict business logic, the database schema, and the rules of engagement.
 
-Paste everything below into a new chat as the first message.
+0. The Golden Rules (For AI Assistants)
+NEVER rush to code. Always confirm alignment and produce a plan first.
 
-Davis & Shirtliff (Dayliff) · ESG & Partnerships Dept
-Next.js 16.4.2 (App Router, Turbopack, cacheComponents) · React 19.3 · TS 5.9 · Tailwind 4.3 · Supabase · Vercel
+Full File Replacements Only. Do not provide partial code snippets (no "replace line 42"). Output the entire file contents so the user can copy-paste.
 
-Provenance: v13 = v12 plus the 2026-11-02 session (Partner Profitability & Suppliers, Project Sites & Variance, Task Center, Realtime Sync, Audit Evidence & Comments, and Detailed Report Templates). Nothing from this session has been through a full end-to-end user test yet.
+Strict Separation of Scoring.
 
-§0 — Paths & imports (NEVER VIOLATE)
-tsconfig: baseUrl: ".", paths: { "@/*": ["./*"] }, strict, moduleResolution: "bundler", isolatedModules, noEmit.
+Department Score: ONLY plan tasks tied to a KPI/Goal/Key Number.
 
-ts
-import { createClient } from "@/app/utils/supabase";
-import { 
-  PERIODS, TASK_STATUSES, STATUS_COLORS, 
-  PROJECT_STATUSES, PROJECT_TYPES, SCORE_PERIODS,
-  PROJECT_LIFECYCLE_STEPS, INFRASTRUCTURE_WORKFLOW, GRANT_WORKFLOW,
-  PARTNER_CATEGORIES, type ScorePeriod 
-} from "@/app/utils/constants";
+Individual Score: ALL tasks (Plan, Project, Ad-hoc) + Initiative actions + Consumption logs.
 
-Inside components: const supabase = createClient();, never a proxy singleton.
+No New Folders. The project uses a flat architecture (app/components, app/utils, app/dashboard). Do not introduce /lib or /hooks.
 
-§0.5 — NO GUESSWORK (SUPREME RULE)
-0.5.1 Verify or ask. Sources of truth, in order: (1) pasted file contents, (2) pasted PowerShell output, (3) pasted Supabase SQL output, (4) pasted tsc / next build output. Anything else: stop and ask with one ready-to-run block.
-0.5.2 Must be verified before use: named exports, table columns, DB enum values, shared type shapes, function signatures, tasksToCsv field count, “use client” status, file existence, current contents of any file being replaced, next.config.ts.
-0.5.3 Before replacing a working file, the user pastes it in full. Preserve “use client” status, import paths, createClient() inside the component, the existing useEffect dep pattern, select("*") vs explicit columns, use(params) + Suspense, and any legal route config.
-0.5.4 Compile checklist: imports resolve; named imports exported; no route-segment config; no top-level await in client files; use(params) only inside Suspense; no SSR new Date(); tasksToCsv fields complete; no unknown columns; .eq/.in types match; useEffect deps are [supabase]/[id]/[fetchTask] or bare + eslint-disable; typed state setters. Any failure: stop and ask.
-0.5.5 Full files only. No snippets or ellipses; if truncation looms, say “part 1 of N. Reply ‘continue’.”
-0.5.6 Stop shape:
-text
-STOPPING — need confirmation before writing.
-Fact needed: <one line>
-Why it blocks me: <one line>
-Command to run: <powershell or sql>
+Images: Use Unsplash URLs for hero images (e.g., https://images.unsplash.com/photo-...).
 
-§0.6–§0.17 (unchanged rules, condensed)
-0.6 [id] / [taskId] are PowerShell wildcards. Always use -LiteralPath.
-0.7 Empty output is not success. Capture the exit code.
-0.8 Batch fact-gathering into one block.
-0.9 tsc green is not done; also run npx next build.
-0.10 cacheComponents: true means runtime exports are illegal.
-0.11 pdf-parse@2.4.5: no default export; only PDFParse.
-0.12 Build diagnostic: npx next build 2>&1 | Select-String -Pattern "Error|error|Failed|failed|✗|✓ Compiled" -Context 2,2.
-0.13 Never mix a Supabase response with Promise.resolve({data:null...}) in one Promise.all.
-0.14 Scan every className for glued tokens.
-0.15 Never overwrite task.weight with step.weight; use t.weight ?? step.weight.
-0.16 Greenwashing without N+1: one batched evidence query.
-0.17 Working style: batch everything; one reply per turn with facts, commands and deliverable.
-0.18 Next.js 16 Blocking Route Error: Never use new Date() in the render cycle or directly inside useMemo. Move it to a useEffect and store it in state.
+Styling: Tailwind CSS. Dark mode is mandatory (Slate 950 background, Slate 900 cards, Emerald/Blue accents).
 
-§1 — What this is
-EPAS for Davis & Shirtliff. Users: Lydia Onditi (manager), Esther Akoth (staff), Bonventure Gor (staff).
-Key goal: manage partners, follow up on meeting requirements, plan next steps, track progress towards goals, with balanced workload.
+1. Tech Stack & Infrastructure
+Framework: Next.js 16 (App Router, Turbopack)
 
-§2 — Current state (2026-11-02)
-Green by build earlier: proxy.ts, utils/*.ts, layout.tsx, login, dashboard/*.
-Shipped this session, ready for testing:
-- database: Added 'Supplier' to partner categories. Added project_sites table. Added task_comments table.
-- app/utils/useRealtime.ts: Global listener that refreshes the router on DB changes.
-- app/components/Charts.tsx: Custom SVG Donut and Bar charts.
-- partners/page.tsx: Profitability report (Sales * Contribution% - Cost), Supplier category, Project counts, and Print/PDF template.
-- projects/page.tsx: Fixed progress math (counts in-progress), Print/PDF template with Watermark and Image placeholders.
-- projects/[id]/page.tsx: Project Sites & Variance table (S-Value, T-Cost, Profit per site).
-- plan/page.tsx: Task Center. Preserves AI upload. Adds List/Calendar/Roadmap views, Personal Target dates, Task Type filters.
-- audit/page.tsx: "Open & Verify" modal showing actual evidence links and comments. Rejection flow with manager comments.
-- dashboard/page.tsx: Added Charts, useRealtimeSync, and Supplier to partner distribution.
+Language: TypeScript
 
-§3 — Database schema requirements (Run this if not done)
-sql
--- 1. Ensure Supplier category (if using enum)
-ALTER TYPE partner_category ADD VALUE IF NOT EXISTS 'Supplier';
+Database & Auth: Supabase (PostgreSQL + RLS)
 
--- 2. Create Project Sites
-create table if not exists public.project_sites (
-  id uuid primary key default gen_random_uuid(),
-  project_id uuid references public.projects(id) on delete cascade,
-  name text not null,
-  location text,
-  s_value numeric default 0,
-  t_cost numeric default 0,
-  created_at timestamptz default now()
-);
+Styling: Tailwind CSS v4
 
--- 3. Create Task Comments
-create table if not exists public.task_comments (
-  id uuid primary key default gen_random_uuid(),
-  task_id uuid references public.tasks(id) on delete cascade,
-  user_id uuid references public.profiles(id),
-  content text not null,
-  created_at timestamptz default now()
-);
+Icons: Lucide-React
 
--- 4. Partner Finance Columns
-alter table public.partners
-  add column if not exists contract_value numeric default 0,
-  add column if not exists sales_value numeric default 0,
-  add column if not exists unit_cost numeric default 0;
+Hosting: Vercel (Free Tier) + Supabase (Free Tier)
 
-notify pgrst, 'reload schema';
+Real-time: Supabase Realtime (Enabled on tasks, evidence, task_comments, projects, profiles, meetings).
 
-§4 — Business logic (non-negotiable)
-- Profitability Formula: `(Sales Value × Contribution %) − Unit Cost`. Contribution % is a report-time input.
-- Task Center: Groups tasks by plan, project, and ad_hoc. Staff can set a "Personal Target" date locally.
-- Audit: Managers must open the evidence link/file before approving. Rejections require a comment stored in task_comments.
-- Reporting: Project and Partner reports must use the D&S header, "know H2O through experience" tagline, and watermark.
-- Automatic Status: 0% = Planning, >0% = Execution, 100% = Completed.
-- Project Variance: Total S-Value - Total T-Cost across all sites.
+2. Database Schema & RLS
+All tables must have RLS enabled with CREATE POLICY "Allow auth full access" ON [table] FOR ALL TO authenticated USING (true) WITH CHECK (true);
 
-§5 — Next.js 16 constraints
-No new Date() directly in Client Components. Set date defaults in useEffect.
-cacheComponents: true; no route-segment configs anywhere.
-proxy.ts exports async function proxy, never middleware.
-Wrapper for dynamic params: use(params) + Suspense.
+Core Tables
+profiles: id, full_name, role ('manager' | 'staff'), can_approve (boolean).
 
-§6 — File status
-File	Status
-utils/{supabase,constants,score,excel,aiImport,useRealtime}.ts, proxy.ts, app/layout.tsx, login	✅ keep
-components/Charts.tsx	✅ new
-dashboard/layout.tsx	✅ updated (realtime sync)
-dashboard/page, audit, projects, projects/[id], plan	✅ rewritten, needs test
-partners/page.tsx	✅ rewritten, needs test
-api/extract-pdf/route.ts	✅ working
+tasks: id, title, description, task_type ('plan', 'project', 'ad_hoc', 'kpi', 'goal', 'key_number'), project_id, assigned_to, dependency (e.g., 'KPI:123', 'GOAL:456', 'KEY:789'), weight (1,2,3), period, due_date, status ('To Do', 'In Progress', 'Blocked', 'Pending Evidence', 'Verified'), start_date, recurrence_rule, notes, phase (for projects), greenwash_overridden.
 
-§7 — Hard rules
-Full files only · RLS stays disabled · createSignedUrl only · no SSR new Date() · no route-segment configs · every form has loading + visible error · score computed on read · design tokens per §1 · §0.5 overrides everything.
+evidence: id, task_id, evidence_link, file_url, uploaded_by, verified_by_manager, uploaded_at.
 
-§8 — FIRST ACTION for the new AI
-Do not write code yet. Ask the user to test:
-1. In Partners, add a Partner with a Sales Value and Unit Cost. Open the Report, set Contribution to 50%, and click Print/PDF to check the watermark and header.
-2. In Projects, open a project. Add a Site with S-Value and T-Cost to see the Variance table calculate. Click the Report button and check the Image Placeholders.
-3. In Task Center (Annual Plan), switch between List, Calendar, and Roadmap. Set a "Personal Target" date.
-4. In Audit, click "Open & Verify" on a pending task. Verify the evidence links open, then Reject it with a comment.
-5. Check the Dashboard to ensure the Realtime Sync updates the charts instantly.
+task_comments: id, task_id, user_id, content, created_at.
+
+task_assignees (Helpers): task_id, profile_id.
+
+projects: id, name, project_type ('CSR Project', 'Grant Project (RBF/OBA)', 'Grant Project (MBG/Matching)', 'Internal Project'), status, partner_id, start_date, target_end_date, bc_job_link, bc_job_number, interventions (array), tie_to_plan, period.
+
+project_sites: id, project_id, name, location, approved_quote, actual_spend, c_cost, partner_revenue.
+
+partners: id, name, category, pipeline_stage, cost_sharing_ratio, zoho_link, partnership_terms, contract_value.
+
+partner_contacts: id, partner_id, name, role, email, phone.
+
+meetings: id, title, date, minutes_summary, category, project_id, goal_id, partner_id, is_recurring, recurrence_rule, created_by.
+
+score_snapshots: id, period, scope, score, captured_at, total_weight, verified_weight.
+
+timeline_logs: id, task_id, old_date, new_date, reason, changed_by.
+
+plan_uploads: id, uploaded_by, file_url.
+
+Flagship Tables
+pillars: id, name (e.g., 'Fuel Consumption'), scope ('Scope 1', 'Scope 2', 'Scope 3', 'Carbon Sink'), theme_color, hero_image_url, default_unit, emission_factor, formula_display_string.
+
+initiatives: id, pillar_id, title, description, target_value, status, context, data_to_collect, evidence_url.
+
+initiative_actions: id, initiative_id, title, completed.
+
+consumption_logs: id, pillar_id, period_start, period_end, raw_quantity, calculated_co2e, verification_status ('Pending', 'Verified').
+
+evidence_files: id, log_id, file_url, file_type, uploaded_by, verified_by, verified_at.
+
+esg_tasks: id, title, description, due_date, status, pillar_id.
+
+target_settings: id, target_name, target_reduction, target_year.
+
+3. Core Business Logic (The Math Engine)
+A. Task Center (app/dashboard/plan/page.tsx)
+Reassignment Flow: Staff requests reassignment → Task status becomes Blocked + [REASSIGNMENT REQUEST] comment. Lydia sees it at the top of the Task Center in red. When she reassigns, the comment deletes and status returns to In Progress.
+
+Evidence Upload: Staff clicks "Mark Complete" → Opens modal → Can add multiple links/notes → Status becomes Pending Evidence.
+
+Project Tasks: The Add Task modal has a Type selector. If 'Project Task' is chosen, the user only selects a project and is immediately redirected to the Project Card (/dashboard/projects/[id]) to create the task there (using the project's specific lifecycle phases).
+
+B. Scoring Logic (app/utils/score.ts)
+Department Score: Filters tasks where task_type === 'plan' AND dependency starts with KPI:, GOAL:, or KEY:.
+
+Score = (Verified Plan Task Weight / Total Plan Task Weight) * 100
+
+Individual Scores: Filters tasks where assigned_to === profileId. (Future update: will also pull from esg_tasks and consumption_logs).
+
+Greenwashing: A task is greenwashed if status === 'Verified' but hasVerifiedEvidence === false.
+
+C. Flagship Logic (app/dashboard/flagship/page.tsx)
+Scope 1: Fuel
+
+Scope 2: Power
+
+Scope 3: Water, Paper, Flights
+
+Carbon Sink: Trees
+
+Net Balance: (Gross Emissions) - (Total Sequestration)
+
+Target %: (Total Sequestration / Target Reduction) * 100
+
+Audit Flow: A consumption log is Pending until an evidence link is uploaded. Once uploaded, it becomes Verified and locks.
+
+Initiatives: Guided by Templates (with Data to Collect field) or Custom-built via the "+ Custom" modal.
+
+D. Project Logic (app/dashboard/projects/[id]/page.tsx)
+Dynamic Lifecycles:
+
+CSR: Assessment, Procurement, Installation, Commissioning, Reconciliation.
+
+RBF/OBA: Contracting, Pre-Financed, Output Delivery, IVA, Claim.
+
+MBG/Matching: Inception, Procurement, Implementation, M&E, Audit.
+
+Internal: Business Case, Budget, Execution, UAT, Handover.
+
+Financials: Automatically calculates Variance (Approved - Actual) and Profit (Revenue - C-Cost) from project_sites.
+
+Reports: Generates a printable HTML report with inline CSS (print-color-adjust: exact !important;) showing Status Dashboard, Metrics, and RAID log.
+
+E. Real-time Sync (app/utils/useRealtime.ts)
+Listens to postgres_changes on all core tables.
+
+Dispatches window.dispatchEvent(new Event("realtime-update")).
+
+Pages listen for this event and re-fetch their specific data.
+
+4. Key Features & UI Patterns
+Dashboard (app/dashboard/page.tsx):
+
+Live Department Score (Strict Plan Tasks only).
+
+Flagship Teaser Widget (Wind turbine image + live Net Carbon Balance).
+
+Verification Alert (only appears for Managers or delegated staff if pendingCount >= 5).
+
+Task Center (app/dashboard/plan/page.tsx):
+
+Tabs for Plan, Project, Ad-Hoc.
+
+Calendar View (Drag & Drop to reschedule).
+
+Auto-Distribute (Wand icon) to balance weight across timelines.
+
+Audit Center (app/dashboard/audit/page.tsx):
+
+Real-time counts of Pending, Greenwashed, Verified.
+
+Rejection flow: Click Reject → adds [REJECTED] comment → task turns red on Staff's screen.
+
+Partner CRM (app/dashboard/partners/page.tsx):
+
+Multi-contact support via partner_contacts table.
+
+360 Profile view showing linked projects, interactions, and revenue.
+
+Meeting Hub (app/dashboard/meetings/page.tsx):
+
+Auto-categorizes into Partner/Project/Plan meeting based on linked IDs.
+
+Extracts AI JSON from pasted notes to create deliverables.
+
+Monday Report (app/dashboard/reports/page.tsx):
+
+Printable briefing. Includes Overdue tasks, This Week's tasks, Next Week's tasks, and previous meeting minutes.
+
+5. How to Update the Platform (Prompts for Future AI)
+To add a new feature:
+
+"Read the Capsule. I want to add [Feature]. Look at the current [specific_file.tsx]. Propose the plan first. Once I say GO, give me the full file contents. Ensure you don't break the strict Department Score logic."
+
+To fix a bug:
+
+"Read the Capsule. I am getting this error: [Paste Error]. The issue is in [file_name]. Here is the current file contents: [Paste code]. Fix it and give me the full file."
+
+To update the database:
+
+"Read the Capsule. I need a new table for [Purpose]. Give me the exact SQL to run in Supabase, including the RLS policies."
+
+6. Deployment & Maintenance
+Local Testing: npm run dev
+
+Push to Prod: git add . → git commit -m "Update" → git push origin main. Vercel will auto-deploy.
+
+Supabase: Keep an eye on the Free Tier limits (500MB DB, 1GB Storage). Use Google Drive links for evidence to save space.
+
+Cache Disabled: The Next.js dev overlay showing "Cache disabled" is normal in local development.
