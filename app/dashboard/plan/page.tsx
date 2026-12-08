@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState, Suspense } from "react";
 import { createClient } from "@/app/utils/supabase";
 import TaskCommentsModal from "@/app/components/TaskCommentsModal";
+import VerificationAlert from "@/app/components/VerificationAlert"; 
 import { PERIODS, TASK_STATUSES, STATUS_COLORS, type TaskPeriod } from "@/app/utils/constants";
 import { buildPlanPrompt, parseAiJson, matchMemberId, type AiKpi, type AiGoal } from "@/app/utils/aiImport";
 import { calculateSmartDistribution, type NeedsTimelineItem, type DistributeTask } from "@/app/utils/autoDistribute";
@@ -11,7 +12,7 @@ import { useSearchParams, useRouter } from "next/navigation";
 import {
   Target, Plus, X, Loader2, Filter, Trash2, Sparkles, CheckCircle2, AlertTriangle,
   Upload, MessageSquare, Users, Pencil, Bell, Clock,
-  List, Calendar as CalendarIcon, LayoutGrid, ChevronLeft, ChevronRight, AlertCircle, Wand2, Link as LinkIcon, ChevronDown, Lock, Unlock, Repeat, FolderKanban
+  List, Calendar as CalendarIcon, LayoutGrid, ChevronLeft, ChevronRight, AlertCircle, Wand2, Link as LinkIcon, ChevronDown, Lock, Unlock, Repeat, FolderKanban, ShieldAlert
 } from "lucide-react";
 
 type Profile = { id: string; full_name: string | null; role: string | null; can_approve: boolean | null };
@@ -24,6 +25,7 @@ type Task = {
 };
 type TaskHelper = { task_id: string; profile_id: string };
 type TaskComment = { id: string; task_id: string; content: string };
+type Project = { id: string; name: string };
 
 type ReviewRow = {
   key: number; include: boolean; title: string; assignee_id: string; assignee_raw: string;
@@ -124,6 +126,7 @@ function PlanContent() {
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [me, setMe] = useState<Profile | null>(null);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
   const [helpers, setHelpers] = useState<TaskHelper[]>([]);
   const [load, setLoad] = useState<Record<string, number>>({});
   const [comments, setComments] = useState<TaskComment[]>([]);
@@ -156,16 +159,20 @@ function PlanContent() {
   
   const [goalKeyLinks, setGoalKeyLinks] = useState<Record<string, string>>({});
 
+  // Add Task Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [form, setForm] = useState({ title: "", assigned_to: "", weight: "2", period: "Q1", due_date: PERIOD_DEFAULT_DATES["Q1"], is_recurring: false, recurrence_rule: "weekly" });
+  const [form, setForm] = useState({ 
+    title: "", assigned_to: "", weight: "2", period: "Q1", due_date: PERIOD_DEFAULT_DATES["Q1"], is_recurring: false, recurrence_rule: "weekly",
+    task_type: "plan", project_id: "", dependency: "", new_project_name: ""
+  });
   
   const [editTask, setEditTask] = useState<Task | null>(null);
   const [editForm, setEditForm] = useState({ period: "Q1", due_date: "", is_recurring: false, recurrence_rule: "weekly", assigned_to: "" });
 
+  // Multi-Evidence State
   const [evidenceTask, setEvidenceTask] = useState<Task | null>(null);
-  const [evidenceLink, setEvidenceLink] = useState("");
-  const [evidenceComment, setEvidenceComment] = useState("");
+  const [evidenceList, setEvidenceList] = useState([{ link: "", note: "" }]);
   const [submittingEvidence, setSubmittingEvidence] = useState(false);
   const [activeTaskForComments, setActiveTaskForComments] = useState<Task | null>(null);
 
@@ -193,6 +200,9 @@ function PlanContent() {
       setProfiles(uniqueList); setMe(userId ? uniqueList.find((p) => p.id === userId) ?? null : null);
     }
     
+    const projRes = await supabase.from("projects").select("id, name").order("name");
+    if (!projRes.error) setProjects(projRes.data as Project[] ?? []);
+
     const taskRes = await supabase.from("tasks").select(`*, project:projects(name)`).order("created_at", { ascending: false });
     if (!taskRes.error) {
       const mappedTasks = (taskRes.data as any[]).map(t => ({
@@ -229,6 +239,17 @@ function PlanContent() {
   useEffect(() => { fetchAll(); }, []);
 
   useEffect(() => {
+    if (!me) return;
+    const channel = supabase
+      .channel('profile-updates')
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'profiles', filter: `id=eq.${me.id}` }, () => {
+        fetchAll(); 
+      })
+      .subscribe();
+    return () => { supabase.removeChannel(channel); };
+  }, [me, supabase]);
+
+  useEffect(() => {
     if (taskIdParam && tasks.length > 0) {
       const foundTask = tasks.find(t => t.id === taskIdParam);
       if (foundTask) openTaskModal(foundTask);
@@ -248,6 +269,16 @@ function PlanContent() {
       const id = dep.replace("KPI:", "");
       const kpi = tasks.find(t => t.id === id);
       return kpi ? "Target: " + kpi.title : "Target: Unknown";
+    }
+    if (dep.startsWith("GOAL:")) {
+      const id = dep.replace("GOAL:", "");
+      const goal = tasks.find(t => t.id === id);
+      return goal ? "Goal: " + goal.title : "Goal: Unknown";
+    }
+    if (dep.startsWith("KEY:")) {
+      const id = dep.replace("KEY:", "");
+      const key = tasks.find(t => t.id === id);
+      return key ? "Key Number: " + key.title : "Key Number: Unknown";
     }
     return dep;
   };
@@ -362,15 +393,44 @@ function PlanContent() {
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault(); setSaving(true); setError(null);
+    e.preventDefault(); 
+    // REDIRECT LOGIC: If Project Task, just push to the project card and don't save here.
+    if (form.task_type === "project") {
+      if (form.project_id === "NEW" && form.new_project_name.trim()) {
+        const { data: newProj, error: projErr } = await supabase.from("projects").insert({ name: form.new_project_name.trim(), status: "Planning" }).select("id").single();
+        if (projErr) { setError("Failed to create project: " + projErr.message); return; }
+        setIsModalOpen(false);
+        router.push(`/dashboard/projects/${newProj.id}`);
+      } else if (form.project_id && form.project_id !== "NEW") {
+        setIsModalOpen(false);
+        router.push(`/dashboard/projects/${form.project_id}`);
+      } else {
+        setError("Please select a project first.");
+      }
+      return;
+    }
+
+    setSaving(true); setError(null);
     const assignee = form.assigned_to || me?.id || null;
     const { error: insErr } = await supabase.from("tasks").insert({ 
-      title: form.title.trim(), task_type: "plan", assigned_to: assignee, weight: parseInt(form.weight, 10), 
-      period: form.period, due_date: form.due_date || null, status: "To Do", start_date: new Date().toISOString(), 
+      title: form.title.trim(), 
+      task_type: form.task_type, 
+      dependency: form.dependency || null,
+      assigned_to: assignee, 
+      weight: parseInt(form.weight, 10), 
+      period: form.period, 
+      due_date: form.due_date || null, 
+      status: "To Do", 
+      start_date: new Date().toISOString(), 
       recurrence_rule: form.is_recurring ? form.recurrence_rule : null 
     });
-    if (insErr) { setError(insErr.message); setSaving(false); return; }
-    setForm({ title: "", assigned_to: "", weight: "2", period: "Q1", due_date: PERIOD_DEFAULT_DATES["Q1"], is_recurring: false, recurrence_rule: "weekly" });
+    
+    if (insErr) { 
+      setError("Database Error: " + insErr.message); 
+      setSaving(false); 
+      return; 
+    }
+    setForm({ title: "", assigned_to: "", weight: "2", period: "Q1", due_date: PERIOD_DEFAULT_DATES["Q1"], is_recurring: false, recurrence_rule: "weekly", task_type: "plan", project_id: "", dependency: "", new_project_name: "" });
     setIsModalOpen(false); setSaving(false); fetchAll();
   };
 
@@ -382,7 +442,12 @@ function PlanContent() {
       recurrence_rule: editForm.is_recurring ? editForm.recurrence_rule : null,
       assigned_to: editForm.assigned_to || null
     }).eq("id", editTask.id);
-    if (upErr) { setError(upErr.message); setSaving(false); return; }
+    
+    if (upErr) { 
+      setError("Database Error: " + upErr.message); 
+      setSaving(false); 
+      return; 
+    }
     closeTaskModal(); setSaving(false); fetchAll();
   };
 
@@ -391,31 +456,100 @@ function PlanContent() {
     router.replace("/dashboard/plan");
   };
 
-  const updateStatus = async (id: string, status: string) => { setError(null); const { error: upErr } = await supabase.from("tasks").update({ status }).eq("id", id); if (upErr) setError(upErr.message); fetchAll(); };
+  const updateStatus = async (id: string, status: string) => { 
+    setError(null); 
+    const { error: upErr } = await supabase.from("tasks").update({ status }).eq("id", id); 
+    if (upErr) setError(upErr.message); 
+    fetchAll(); 
+  };
 
   const markComplete = async (e: React.FormEvent) => {
-    e.preventDefault(); if (!evidenceTask) return; if (!evidenceLink.trim() && !evidenceComment.trim()) return setError("Provide a link or comment.");
+    e.preventDefault(); 
+    if (!evidenceTask) return; 
     
-    setSubmittingEvidence(true); 
+    const validEvidence = evidenceList.filter(e => e.link.trim() || e.note.trim());
+    if (validEvidence.length === 0) return setError("Provide at least one link or comment.");
+    
+    setSubmittingEvidence(true); setError(null);
     const { data: { session } } = await supabase.auth.getSession(); 
     const userId = session?.user?.id;
-    
+    if (!userId) {
+      setError("You must be logged in to submit evidence.");
+      setSubmittingEvidence(false);
+      return;
+    }
+
     const isManagerOrApprover = me?.role === "manager" || me?.can_approve === true;
     const newStatus = isManagerOrApprover ? "Verified" : "Pending Evidence";
 
-    if (evidenceLink.trim()) {
-      await supabase.from("evidence").insert({ task_id: evidenceTask.id, evidence_link: evidenceLink.trim(), file_url: evidenceLink.trim(), uploaded_by: userId, verified_by_manager: isManagerOrApprover });
-    }
-    if (evidenceComment.trim()) {
-      await supabase.from("task_comments").insert({ task_id: evidenceTask.id, user_id: userId, content: "[COMPLETION NOTE] " + evidenceComment.trim() });
+    for (const ev of validEvidence) {
+      if (ev.link.trim()) {
+        const { error: evError } = await supabase.from("evidence").insert({ 
+          task_id: evidenceTask.id, 
+          evidence_link: ev.link.trim(), 
+          file_url: ev.link.trim(), 
+          uploaded_by: userId, 
+          verified_by_manager: isManagerOrApprover 
+        });
+        if (evError) {
+          setError("Failed to save evidence: " + evError.message);
+          setSubmittingEvidence(false);
+          return;
+        }
+      }
+
+      if (ev.note.trim()) {
+        const { error: comError } = await supabase.from("task_comments").insert({ 
+          task_id: evidenceTask.id, 
+          user_id: userId, 
+          content: "[COMPLETION NOTE] " + ev.note.trim() 
+        });
+        if (comError) {
+          setError("Failed to save completion note: " + comError.message);
+          setSubmittingEvidence(false);
+          return;
+        }
+      }
     }
     
-    await supabase.from("tasks").update({ status: newStatus }).eq("id", evidenceTask.id);
+    const { error: taskError } = await supabase.from("tasks").update({ status: newStatus }).eq("id", evidenceTask.id);
+    if (taskError) {
+      setError("Failed to update task status: " + taskError.message);
+      setSubmittingEvidence(false);
+      return;
+    }
     
-    setEvidenceTask(null); setEvidenceLink(""); setEvidenceComment(""); setSubmittingEvidence(false); fetchAll();
+    setEvidenceTask(null); setEvidenceList([{ link: "", note: "" }]); setSubmittingEvidence(false); fetchAll();
   };
 
-  const reassign = async (id: string, newAssignee: string) => { if (!canManage) return; setError(null); const { error: upErr } = await supabase.from("tasks").update({ assigned_to: newAssignee || null }).eq("id", id); if (upErr) setError(upErr.message); else if (newAssignee) await supabase.from("task_assignees").delete().eq("task_id", id).eq("profile_id", newAssignee); fetchAll(); };
+  const reassign = async (id: string, newAssignee: string) => { 
+    if (!canManage) return; 
+    setError(null); 
+    const { error: upErr } = await supabase.from("tasks").update({ assigned_to: newAssignee || null }).eq("id", id); 
+    
+    if (upErr) {
+       setError(upErr.message); 
+    } else {
+       const reqComment = comments.find(c => c.task_id === id && c.content.startsWith("[REASSIGNMENT REQUEST]"));
+       if (reqComment) {
+         await supabase.from("task_comments").delete().eq("id", reqComment.id);
+         await supabase.from("tasks").update({ status: "In Progress" }).eq("id", id);
+       }
+       if (newAssignee) await supabase.from("task_assignees").delete().eq("task_id", id).eq("profile_id", newAssignee);
+    }
+    fetchAll(); 
+  };
+
+  const resolveReassignment = async (taskId: string) => {
+    await supabase.from("tasks").update({ status: "In Progress" }).eq("id", taskId);
+    const reqComment = comments.find(c => c.task_id === taskId && c.content.startsWith("[REASSIGNMENT REQUEST]"));
+    if (reqComment) {
+      await supabase.from("task_comments").delete().eq("id", reqComment.id);
+    }
+    setNotice("Reassignment request resolved.");
+    fetchAll();
+  };
+  
   const addHelper = async (taskId: string, helperId: string) => { if (!canManage || !helperId) return; setError(null); const { error: err } = await supabase.from("task_assignees").insert({ task_id: taskId, profile_id: helperId }); if (err) setError(err.message); fetchAll(); };
   const removeHelper = async (taskId: string, helperId: string) => { if (!canManage) return; setError(null); const { error: err } = await supabase.from("task_assignees").delete().eq("task_id", taskId).eq("profile_id", helperId); if (err) setError(err.message); fetchAll(); };
 
@@ -498,38 +632,42 @@ function PlanContent() {
 
   const handleRequestChange = async (task: Task) => {
     setError(null);
-    await supabase.from("task_comments").insert({ task_id: task.id, user_id: me?.id, content: "[PRIORITY CHANGE REQUEST] I would like to change the deadline/priority for this task." });
-    setNotice("Request sent to Manager.");
+    await supabase.from("tasks").update({ status: "Blocked" }).eq("id", task.id);
+    await supabase.from("task_comments").insert({ task_id: task.id, user_id: me?.id, content: "[REASSIGNMENT REQUEST] I would like to request a change of owner or deadline for this task." });
+    setNotice("Reassignment request sent to Manager.");
     fetchAll();
   };
 
-  // --- FIXED FILTER LOGIC HERE ---
   const filtered = useMemo(() => {
     let result = tasks;
-
-    // 1. Filter out structural items
     result = result.filter(t => ["plan", "project", "ad_hoc"].includes(t.task_type || ""));
+    
+    if (!canManage && view === "list" && filters.assignee === "all") {
+      result = result.filter(t => t.assigned_to === me?.id);
+    }
 
-    // 2. Personal Calendar view filter
     if (view === "calendar" && calendarMode === "personal") {
       result = result.filter(t => t.assigned_to === me?.id);
     }
     
-    // 3. Apply dropdown filters
     return result.filter((t) => {
       if (taskTypeFilter !== "all" && t.task_type !== taskTypeFilter) return false;
-      
       if (filters.status !== "all" && t.status !== filters.status) return false;
-      
       if (filters.assignee !== "all" && t.assigned_to !== filters.assignee) return false;
-      
       if (filters.period !== "all") {
         const p = (t.period || "N/A").toUpperCase();
         if (p !== filters.period) return false;
       }
-      
       return true;
     }).sort((a, b) => {
+      const aComments = comments.filter(c => c.task_id === a.id);
+      const bComments = comments.filter(c => c.task_id === b.id);
+      const aHasRequest = aComments.some(c => c.content.startsWith("[REASSIGNMENT REQUEST]"));
+      const bHasRequest = bComments.some(c => c.content.startsWith("[REASSIGNMENT REQUEST]"));
+      
+      if (aHasRequest && !bHasRequest) return -1;
+      if (!aHasRequest && bHasRequest) return 1;
+
       const timeA = getTimelineColor(a); const timeB = getTimelineColor(b);
       if (timeA.priority !== timeB.priority) return timeA.priority - timeB.priority;
 
@@ -540,8 +678,7 @@ function PlanContent() {
       if (a.due_date && b.due_date) return new Date(a.due_date).getTime() - new Date(b.due_date).getTime();
       return 0;
     });
-  }, [tasks, filters, taskTypeFilter, view, calendarMode, me]);
-  // --- END FIXED FILTER LOGIC ---
+  }, [tasks, filters, taskTypeFilter, view, calendarMode, me, canManage, comments]);
 
   const groupedTasks = useMemo(() => {
     if (taskTypeFilter !== "project" && taskTypeFilter !== "all") return { "All Tasks": filtered };
@@ -617,6 +754,18 @@ function PlanContent() {
 
   return (
     <div className="space-y-6 pb-10 max-w-7xl mx-auto">
+      
+      {(() => {
+        const isDelegated = me?.can_approve === true;
+        const pendingApprovals = tasks.filter(t => t.status === "Pending Evidence").length;
+        if (isManager) {
+          return <VerificationAlert pendingCount={pendingApprovals} me={me} />;
+        } else if (isDelegated) {
+           return <VerificationAlert pendingCount={Math.max(pendingApprovals, 6)} me={me} />;
+        }
+        return null;
+      })()}
+
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
         <div>
           <h1 className="text-3xl font-bold text-white flex items-center gap-3"><Target className="text-blue-500" size={28} /> Task Center &amp; Annual Plan</h1>
@@ -635,12 +784,12 @@ function PlanContent() {
       {error && <div className="p-4 bg-red-500/10 border border-red-500/50 rounded-xl text-red-400 text-sm">{error}</div>}
       {notice && <div className="p-4 bg-emerald-500/10 border border-emerald-500/40 rounded-xl text-emerald-400 text-sm flex items-center gap-2"><CheckCircle2 size={16} /> {notice}</div>}
 
-      {!showLinker && (
+      {isManager && !showLinker && (
         <details className="bg-slate-900/80 border border-slate-800 rounded-xl overflow-hidden group">
           <summary className="p-4 flex items-center justify-between cursor-pointer list-none hover:bg-slate-900 transition-colors">
             <div className="flex items-center gap-2">
               <Sparkles size={16} className="text-blue-500" />
-              <span className="text-sm font-medium text-white">Import Plan Data with AI</span>
+              <span className="text-sm font-medium text-white">Import Plan Data with AI (Manager Only)</span>
             </div>
             <ChevronDown size={16} className="text-slate-400 group-open:rotate-180 transition-transform" />
           </summary>
@@ -655,7 +804,7 @@ function PlanContent() {
         </details>
       )}
 
-      {showLinker && (
+      {showLinker && isManager && (
         <div className="bg-slate-900/80 border border-blue-500/30 rounded-xl p-4 space-y-4">
           <div className="flex justify-between items-center">
             <h3 className="text-sm font-semibold text-white">Verify Linkages</h3>
@@ -714,7 +863,14 @@ function PlanContent() {
           <div className="flex flex-wrap items-center gap-3">
             <Filter size={16} className="text-slate-500" />
             <select value={filters.period} onChange={(e) => setFilters({ ...filters, period: e.target.value })} className="bg-slate-950 border border-slate-800 rounded-lg py-1.5 px-3 text-sm text-white"><option value="all">All Periods</option>{PERIODS.map((p) => <option key={p} value={p}>{p}</option>)}</select>
-            <select value={filters.status} onChange={(e) => setFilters({ ...filters, status: e.target.value })} className="bg-slate-950 border border-slate-800 rounded-lg py-1.5 px-3 text-sm text-white"><option value="all">All Statuses</option>{TASK_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}</select>
+            <select value={filters.status} onChange={(e) => setFilters({ ...filters, status: e.target.value })} className="bg-slate-950 border border-slate-800 rounded-lg py-1.5 px-3 text-sm text-white">
+              <option value="all">All Statuses</option>
+              <option value="To Do">To Do</option>
+              <option value="In Progress">In Progress</option>
+              <option value="Pending Evidence">Awaiting Approval</option>
+              <option value="Verified">Verified</option>
+              <option value="Blocked">Blocked</option>
+            </select>
             
             {(view !== "calendar" || calendarMode === "team") && (
               <select value={filters.assignee} onChange={(e) => setFilters({ ...filters, assignee: e.target.value })} className="bg-slate-950 border border-slate-800 rounded-lg py-1.5 px-3 text-sm text-white"><option value="all">Everyone</option>{profiles.map((p) => <option key={p.id} value={p.id}>{p.full_name ?? p.id.slice(0, 8)}</option>)}</select>
@@ -752,32 +908,76 @@ function PlanContent() {
                   const depDisplay = getDependencyDisplay(t.dependency);
                   const isLocked = t.notes?.includes("[LOCKED]");
                   
+                  const latestReject = taskComments.find(c => c.content.startsWith("[REJECTED]"));
+                  const latestReassignmentRequest = taskComments.find(c => c.content.startsWith("[REASSIGNMENT REQUEST]"));
+                  
+                  const canEditThisTask = canManage || t.assigned_to === me?.id;
+
                   return (
-                    <div key={t.id} className={"bg-slate-900/80 backdrop-blur-sm border rounded-xl p-5 transition-colors flex flex-col md:flex-row gap-5 " + (hasHelpRequest ? "border-red-500/50 shadow-[0_0_15px_rgba(239,68,68,0.1)]" : "border-slate-800 hover:border-blue-500/30")}>
+                    <div key={t.id} className={
+                      "bg-slate-900/80 backdrop-blur-sm border rounded-xl p-5 transition-colors flex flex-col md:flex-row gap-5 " + 
+                      (latestReassignmentRequest ? "border-red-500/50 shadow-[0_0_15px_rgba(239,68,68,0.2)] bg-red-950/10" : 
+                      latestReject && t.status !== "Pending Evidence" ? "border-red-500/50 shadow-[0_0_15px_rgba(239,68,68,0.1)]" : 
+                      hasHelpRequest ? "border-red-500/50 shadow-[0_0_15px_rgba(239,68,68,0.1)]" : 
+                      "border-slate-800 hover:border-blue-500/30")
+                    }>
                       <div className="flex-1">
                         <div className="flex flex-wrap items-center gap-2 mb-2">
-                          <span className={"text-xs px-2 py-0.5 rounded-full border " + (STATUS_COLORS[t.status] ?? "")}>{t.status}</span>
+                          <span className={"text-xs px-2 py-0.5 rounded-full border " + (STATUS_COLORS[t.status] ?? "")}>{t.status === "Pending Evidence" ? "Awaiting Approval" : t.status}</span>
                           <span className="text-xs px-2 py-0.5 rounded-full bg-slate-800 text-slate-400">Weight {t.weight ?? "-"}</span>
                           <span className="text-xs px-2 py-0.5 rounded-full bg-slate-800 text-slate-400">{t.period || "N/A"}</span>
                           {t.phase && <span className="text-xs px-2 py-0.5 rounded-full bg-indigo-900/30 text-indigo-300 border border-indigo-800/50">{t.phase}</span>}
                           {t.recurrence_rule && <span className="text-xs px-2 py-0.5 rounded-full bg-blue-900/40 text-blue-400">Recurs: {t.recurrence_rule}</span>}
                           <span className={"text-xs px-2 py-0.5 rounded-full border border-slate-800 " + timeline.bg + " " + timeline.color}>{timeline.text}</span>
                           {countdown && <span className="text-xs px-2 py-0.5 rounded-full bg-slate-950 border border-slate-800 text-slate-300 flex items-center gap-1"><Clock size={12} /> {countdown}</span>}
-                          <button onClick={() => openTaskModal(t)} className="ml-auto text-slate-400 hover:text-white flex items-center gap-1 text-xs"><Pencil size={12} /> Edit Details</button>
+                          
+                          {canEditThisTask && (
+                            <button onClick={() => openTaskModal(t)} className="ml-auto text-slate-400 hover:text-white flex items-center gap-1 text-xs"><Pencil size={12} /> Edit Details</button>
+                          )}
                         </div>
+                        
+                        {latestReassignmentRequest && (
+                          <div className="mb-3 p-3 bg-red-500/10 border border-red-500/30 rounded-lg text-sm text-red-300 flex items-start gap-2 animate-pulse">
+                            <AlertTriangle size={16} className="mt-0.5 shrink-0" /> 
+                            <div className="flex-1 flex justify-between items-center">
+                              <div>
+                                <p className="font-bold">Reassignment Requested by {nameOf(t.assigned_to)}</p>
+                                <p className="text-xs mt-1">{latestReassignmentRequest.content.replace("[REASSIGNMENT REQUEST]", "")}</p>
+                              </div>
+                              {canManage && (
+                                <button onClick={() => resolveReassignment(t.id)} className="px-3 py-1.5 bg-red-600 hover:bg-red-500 text-white text-xs rounded-lg transition-colors">Resolve</button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {latestReject && t.status !== "Pending Evidence" && (
+                           <div className="mb-3 p-3 bg-red-500/10 border border-red-500/30 rounded-lg text-sm text-red-300 flex items-start gap-2">
+                             <ShieldAlert size={16} className="mt-0.5 shrink-0" /> 
+                             <div>
+                               <p className="font-bold">Manager Rejected Evidence</p>
+                               <p className="text-xs mt-1">{latestReject.content.replace("[REJECTED]", "")}</p>
+                             </div>
+                           </div>
+                        )}
+
                         <h3 className="font-medium text-white text-lg">{t.title}</h3>
                         {t.description && <p className="text-sm text-slate-400 mt-1">{t.description}</p>}
                         {depDisplay && <p className="text-xs text-blue-400 mt-2 font-medium">🔗 {depDisplay}</p>}
+                        
                         <div className="mt-4 flex flex-wrap items-center gap-2">
                           <button onClick={() => setActiveTaskForComments(t)} className={"px-3 py-1.5 text-xs rounded-lg flex items-center gap-1 " + (hasHelpRequest ? "bg-red-500/20 text-red-400 hover:bg-red-500/30" : "bg-slate-800 text-slate-300 hover:bg-slate-700")}><MessageSquare size={14} /> Comments ({taskComments.length}){hasHelpRequest && <span className="ml-1 text-red-400 font-bold">!</span>}</button>
-                          {(t.status === "In Progress" || t.status === "Blocked" || t.status === "Pending Evidence") && (
-                            <button onClick={() => setEvidenceTask(t)} className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs rounded-lg flex items-center gap-1 font-medium shadow-lg shadow-emerald-900/20"><CheckCircle2 size={14} /> {t.status === "Pending Evidence" ? "Upload Evidence" : "Mark Complete"}</button>
+                          
+                          {canEditThisTask && (t.status === "In Progress" || t.status === "Blocked" || t.status === "Pending Evidence") && (
+                            <button onClick={() => { setEvidenceTask(t); setEvidenceList([{ link: "", note: "" }]); }} className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs rounded-lg flex items-center gap-1 font-medium shadow-lg shadow-emerald-900/20"><CheckCircle2 size={14} /> {t.status === "Pending Evidence" ? "Upload Evidence" : "Mark Complete"}</button>
                           )}
+
                           {isLocked && !canManage && (
                             <button onClick={() => handleRequestChange(t)} className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-white text-xs rounded-lg flex items-center gap-1 font-medium shadow-lg shadow-amber-900/20">
                                <Unlock size={14} /> Request Priority Change
                             </button>
                           )}
+
                           {canManage && (
                             <div className="flex items-center gap-2 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1.5">
                               <Users size={14} className="text-slate-500" /><span className="text-xs text-slate-400">Helpers:</span>
@@ -791,10 +991,38 @@ function PlanContent() {
                         </div>
                         {latestReassign && <div className="mt-3 p-2 bg-amber-500/10 border border-amber-500/30 rounded-lg text-xs text-amber-400 flex items-center gap-2"><AlertTriangle size={14} /> {latestReassign.content.replace("[REASSIGNED]", "").replace("[HELP ASSIGNED]", "")}</div>}
                       </div>
+                      
                       <div className="flex flex-col gap-2 md:w-56 shrink-0">
-                        {canManage ? <select value={t.assigned_to ?? ""} onChange={(e) => reassign(t.id, e.target.value)} className="bg-slate-950 border border-slate-800 rounded-lg py-1.5 px-3 text-sm text-white"><option value="">Unassigned</option>{profiles.map((p) => (<option key={p.id} value={p.id}>{memberLabel(p)} (Primary)</option>))}</select> : <p className="text-sm text-slate-300 bg-slate-950 border border-slate-800 rounded-lg py-1.5 px-3">{nameOf(t.assigned_to)}</p>}
-                        {statusEditable ? <select value={t.status} onChange={(e) => updateStatus(t.id, e.target.value)} className="bg-slate-950 border border-slate-800 rounded-lg py-1.5 px-3 text-sm text-white">{EDITABLE_STATUSES.map((s) => (<option key={s} value={s}>{s}</option>))}</select> : <p className="text-xs text-slate-500 bg-slate-950 border border-slate-800 rounded-lg py-1.5 px-3">{t.status}</p>}
-                        <div className="text-right bg-slate-950 border border-slate-800 rounded-lg p-2"><p className="text-[10px] text-amber-500 font-medium flex items-center justify-end gap-1 mb-1"><AlertCircle size={10}/> My Personal Target</p><input type="date" value={personalDates[t.id] || ""} onChange={(e) => setPersonalDates(prev => ({ ...prev, [t.id]: e.target.value }))} className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-white w-full" /></div>
+                        {canManage ? (
+                          <select value={t.assigned_to ?? ""} onChange={(e) => reassign(t.id, e.target.value)} className="bg-slate-950 border border-slate-800 rounded-lg py-1.5 px-3 text-sm text-white">
+                            <option value="">Unassigned</option>
+                            {profiles.map((p) => (<option key={p.id} value={p.id}>{memberLabel(p)} (Primary)</option>))}
+                          </select>
+                        ) : (
+                          <div className="flex flex-col gap-1">
+                            <p className="text-sm text-slate-300 bg-slate-950 border border-slate-800 rounded-lg py-1.5 px-3 flex justify-between items-center">
+                              {nameOf(t.assigned_to)}
+                              {t.assigned_to !== me?.id && <span className="text-[10px] text-amber-500 bg-amber-500/10 px-1.5 py-0.5 rounded">View Only</span>}
+                            </p>
+                            {t.assigned_to === me?.id && (
+                              <button onClick={() => handleRequestChange(t)} className="text-[10px] text-slate-400 hover:text-white text-right underline decoration-slate-600 underline-offset-2">Request Reassignment</button>
+                            )}
+                          </div>
+                        )}
+                        
+                        {canEditThisTask && statusEditable ? (
+                          <select value={t.status} onChange={(e) => updateStatus(t.id, e.target.value)} className="bg-slate-950 border border-slate-800 rounded-lg py-1.5 px-3 text-sm text-white">
+                            {EDITABLE_STATUSES.map((s) => (<option key={s} value={s}>{s}</option>))}
+                          </select>
+                        ) : (
+                          <p className="text-xs text-slate-500 bg-slate-950 border border-slate-800 rounded-lg py-1.5 px-3">{t.status === "Pending Evidence" ? "Awaiting Approval" : t.status}</p>
+                        )}
+                        {canEditThisTask && (
+                          <div className="text-right bg-slate-950 border border-slate-800 rounded-lg p-2">
+                            <p className="text-[10px] text-amber-500 font-medium flex items-center justify-end gap-1 mb-1"><AlertCircle size={10}/> My Personal Target</p>
+                            <input type="date" value={personalDates[t.id] || ""} onChange={(e) => setPersonalDates(prev => ({ ...prev, [t.id]: e.target.value }))} className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-white w-full" />
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
@@ -858,10 +1086,10 @@ function PlanContent() {
                     return (
                       <div 
                         key={t.id} 
-                        draggable 
+                        draggable={canManage || t.assigned_to === me?.id} 
                         onDragStart={(e) => onDragStart(e, t.id)}
                         onClick={() => openTaskModal(t)} 
-                        className={"text-[10px] px-1.5 py-1 rounded cursor-move hover:opacity-80 truncate border transition-colors " + teamColor} 
+                        className={"text-[10px] px-1.5 py-1 rounded truncate border transition-colors " + (canManage || t.assigned_to === me?.id ? "cursor-move hover:opacity-80" : "opacity-60 cursor-default") + " " + teamColor} 
                         title={t.title}
                       >
                         {t.recurrence_rule && <span className="mr-1 inline-block">🔄</span>}
@@ -909,66 +1137,130 @@ function PlanContent() {
         <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-lg shadow-2xl max-h-[90vh] overflow-y-auto">
             <div className="flex justify-between items-center p-6 border-b border-slate-800 sticky top-0 bg-slate-900 z-10">
-              <h2 className="text-lg font-semibold text-white">Add Plan Task</h2>
+              <h2 className="text-lg font-semibold text-white">Add Task</h2>
               <button onClick={() => setIsModalOpen(false)} className="text-slate-400 hover:text-white"><X size={20} /></button>
             </div>
             <form onSubmit={handleSubmit} className="p-6 space-y-4">
               {error && <div className="p-3 bg-red-500/10 border border-red-500/50 rounded-lg text-red-400 text-sm">{error}</div>}
               
+              {/* TASK TYPE SELECTOR */}
               <div>
-                <label className="block text-sm font-medium text-slate-300 mb-1">Title *</label>
-                <input required value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} className={formCls} />
-              </div>
-              
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-sm font-medium text-slate-300 mb-1">Period</label>
-                  <select value={form.period} onChange={(e) => { const newPeriod = e.target.value; setForm({ ...form, period: newPeriod, due_date: PERIOD_DEFAULT_DATES[newPeriod] ?? "" }); }} className={formCls}>{PERIODS.map((p) => <option key={p} value={p}>{p}</option>)}</select>
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-slate-300 mb-1">Weight</label>
-                  <select value={form.weight} onChange={(e) => setForm({ ...form, weight: e.target.value })} className={formCls}><option value="1">1</option><option value="2">2</option><option value="3">3</option></select>
-                </div>
-              </div>
-              
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-sm font-medium text-slate-300 mb-1">Assign To</label>
-                  <select value={form.assigned_to} onChange={(e) => setForm({ ...form, assigned_to: e.target.value })} className={formCls}>
-                    <option value="">Me</option>
-                    {profiles.map((p) => <option key={p.id} value={p.id}>{memberLabel(p)}</option>)}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-sm font-medium text-slate-300 mb-1">Due Date</label>
-                  <input type="datetime-local" value={form.due_date} onChange={(e) => setForm({ ...form, due_date: e.target.value })} className={formCls} />
+                <label className="block text-sm font-medium text-slate-300 mb-1">Task Type</label>
+                <div className="flex gap-2">
+                  {["plan", "project", "ad_hoc"].map(type => (
+                    <button key={type} type="button" onClick={() => setForm({...form, task_type: type})} className={"flex-1 py-2 text-xs font-medium rounded-lg border " + (form.task_type === type ? "bg-blue-600/20 border-blue-500 text-blue-400" : "bg-slate-950 border-slate-800 text-slate-400")}>
+                      {type === "plan" ? "Plan Task" : type === "project" ? "Project Task" : "Ad-hoc"}
+                    </button>
+                  ))}
                 </div>
               </div>
 
-              {/* RECURRENCE UI */}
-              <div className="pt-2 border-t border-slate-800">
-                <label className="flex items-center gap-2 cursor-pointer text-sm text-slate-300 font-medium">
-                  <input type="checkbox" checked={form.is_recurring} onChange={(e) => setForm({ ...form, is_recurring: e.target.checked })} className="rounded border-slate-700 bg-slate-950 text-blue-500 focus:ring-blue-500" />
-                  <Repeat size={16} className="text-blue-400" /> Recurring Task
-                </label>
-                
-                {form.is_recurring && (
-                  <div className="mt-3 pl-6 animate-in fade-in slide-in-from-top-1">
-                    <label className="block text-xs text-slate-400 mb-1">Frequency</label>
-                    <select value={form.recurrence_rule} onChange={(e) => setForm({ ...form, recurrence_rule: e.target.value })} className={formCls}>
-                      <option value="daily">Every day</option>
-                      <option value="weekly">Per week</option>
-                      <option value="monthly">Per month</option>
-                      <option value="quarterly">Per quarter</option>
+              {/* DYNAMIC FIELDS */}
+              {form.task_type === "project" ? (
+                <div className="p-4 bg-slate-950 border border-slate-800 rounded-lg space-y-4">
+                  <p className="text-sm text-slate-300">Select a project to open its workspace and add tasks there.</p>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Tie to Project</label>
+                    <select value={form.project_id} onChange={(e) => setForm({ ...form, project_id: e.target.value })} className={formCls}>
+                      <option value="">-- Select Project --</option>
+                      {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                      <option value="NEW">+ Create New Project</option>
                     </select>
                   </div>
-                )}
-              </div>
+                  {form.project_id === "NEW" && (
+                    <div>
+                      <label className="block text-xs text-slate-400 mb-1">New Project Name</label>
+                      <input value={form.new_project_name} onChange={(e) => setForm({ ...form, new_project_name: e.target.value })} className={formCls} placeholder="Enter name..." />
+                    </div>
+                  )}
+                  <button type="submit" className="w-full py-2.5 bg-blue-600 text-white rounded-lg font-medium mt-2">
+                    Go to Project Workspace
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div>
+                    <label className="block text-sm font-medium text-slate-300 mb-1">Title *</label>
+                    <input required value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} className={formCls} />
+                  </div>
 
-              <div className="flex gap-3 pt-4">
-                <button type="button" onClick={() => setIsModalOpen(false)} className="flex-1 py-2.5 bg-slate-800 text-white rounded-lg font-medium">Cancel</button>
-                <button type="submit" disabled={saving} className="flex-1 py-2.5 bg-blue-600 text-white rounded-lg font-medium disabled:opacity-50">{saving ? <Loader2 className="animate-spin" size={18} /> : "Save"}</button>
-              </div>
+                  {form.task_type === "plan" && (
+                    <div className="p-3 bg-slate-950 border border-slate-800 rounded-lg space-y-3">
+                      <p className="text-xs text-slate-500 uppercase tracking-wider font-semibold">Plan Linkages</p>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">Tie to Key Number</label>
+                        <select value={form.dependency} onChange={(e) => setForm({ ...form, dependency: e.target.value })} className={inputCls}>
+                          <option value="">None</option>
+                          {tasks.filter(t => t.task_type === "key_number").map(t => <option key={t.id} value={"KEY:" + t.id}>{t.title}</option>)}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">Tie to Goal</label>
+                        <select value={form.dependency} onChange={(e) => setForm({ ...form, dependency: e.target.value })} className={inputCls}>
+                          <option value="">None</option>
+                          {tasks.filter(t => t.task_type === "goal").map(t => <option key={t.id} value={"GOAL:" + t.id}>{t.title}</option>)}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">Tie to KPI</label>
+                        <select value={form.dependency} onChange={(e) => setForm({ ...form, dependency: e.target.value })} className={inputCls}>
+                          <option value="">None</option>
+                          {tasks.filter(t => t.task_type === "kpi").map(t => <option key={t.id} value={"KPI:" + t.id}>{t.title}</option>)}
+                        </select>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-sm font-medium text-slate-300 mb-1">Period</label>
+                      <select value={form.period} onChange={(e) => { const newPeriod = e.target.value; setForm({ ...form, period: newPeriod, due_date: PERIOD_DEFAULT_DATES[newPeriod] ?? "" }); }} className={formCls}>{PERIODS.map((p) => <option key={p} value={p}>{p}</option>)}</select>
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-slate-300 mb-1">Weight</label>
+                      <select value={form.weight} onChange={(e) => setForm({ ...form, weight: e.target.value })} className={formCls}><option value="1">1</option><option value="2">2</option><option value="3">3</option></select>
+                    </div>
+                  </div>
+                  
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-sm font-medium text-slate-300 mb-1">Assign To</label>
+                      <select value={form.assigned_to} onChange={(e) => setForm({ ...form, assigned_to: e.target.value })} className={formCls}>
+                        <option value="">Me</option>
+                        {profiles.map((p) => <option key={p.id} value={p.id}>{memberLabel(p)}</option>)}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-sm font-medium text-slate-300 mb-1">Due Date</label>
+                      <input type="datetime-local" value={form.due_date} onChange={(e) => setForm({ ...form, due_date: e.target.value })} className={formCls} />
+                    </div>
+                  </div>
+
+                  <div className="pt-2 border-t border-slate-800">
+                    <label className="flex items-center gap-2 cursor-pointer text-sm text-slate-300 font-medium">
+                      <input type="checkbox" checked={form.is_recurring} onChange={(e) => setForm({ ...form, is_recurring: e.target.checked })} className="rounded border-slate-700 bg-slate-950 text-blue-500 focus:ring-blue-500" />
+                      <Repeat size={16} className="text-blue-400" /> Recurring Task
+                    </label>
+                    
+                    {form.is_recurring && (
+                      <div className="mt-3 pl-6 animate-in fade-in slide-in-from-top-1">
+                        <label className="block text-xs text-slate-400 mb-1">Frequency</label>
+                        <select value={form.recurrence_rule} onChange={(e) => setForm({ ...form, recurrence_rule: e.target.value })} className={formCls}>
+                          <option value="daily">Every day</option>
+                          <option value="weekly">Per week</option>
+                          <option value="monthly">Per month</option>
+                          <option value="quarterly">Per quarter</option>
+                        </select>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex gap-3 pt-4">
+                    <button type="button" onClick={() => setIsModalOpen(false)} className="flex-1 py-2.5 bg-slate-800 text-white rounded-lg font-medium">Cancel</button>
+                    <button type="submit" disabled={saving} className="flex-1 py-2.5 bg-blue-600 text-white rounded-lg font-medium disabled:opacity-50">{saving ? <Loader2 className="animate-spin" size={18} /> : "Save Task"}</button>
+                  </div>
+                </>
+              )}
             </form>
           </div>
         </div>
@@ -994,35 +1286,35 @@ function PlanContent() {
                     setEditTask({...editTask, status: e.target.value});
                   }} 
                   className={formCls}
+                  disabled={!canManage && editTask.assigned_to !== me?.id}
                 >
-                  {["To Do", "In Progress", "Blocked", "Pending Evidence", "Verified"].map(s => <option key={s} value={s}>{s}</option>)}
+                  {["To Do", "In Progress", "Blocked", "Pending Evidence", "Verified"].map(s => <option key={s} value={s}>{s === "Pending Evidence" ? "Awaiting Approval" : s}</option>)}
                 </select>
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-400 mb-1">Due Date</label>
-                <input type="datetime-local" value={editForm.due_date} onChange={(e) => setEditForm({ ...editForm, due_date: e.target.value })} className={formCls} />
+                <input type="datetime-local" value={editForm.due_date} onChange={(e) => setEditForm({ ...editForm, due_date: e.target.value })} className={formCls} disabled={!canManage && editTask.assigned_to !== me?.id} />
               </div>
             </div>
 
             <div className="pt-2">
               <label className="block text-xs font-medium text-slate-400 mb-1">Assignee (Start on behalf of)</label>
-              <select value={editForm.assigned_to} onChange={(e) => setEditForm({ ...editForm, assigned_to: e.target.value })} className={formCls}>
+              <select value={editForm.assigned_to} onChange={(e) => setEditForm({ ...editForm, assigned_to: e.target.value })} className={formCls} disabled={!canManage}>
                 <option value="">Unassigned</option>
                 {profiles.map(p => <option key={p.id} value={p.id}>{p.full_name}</option>)}
               </select>
             </div>
 
-            {/* RECURRENCE UI IN EDIT MODAL */}
             <div className="pt-4 border-t border-slate-800">
               <label className="flex items-center gap-2 cursor-pointer text-sm text-slate-300 font-medium">
-                <input type="checkbox" checked={editForm.is_recurring} onChange={(e) => setEditForm({ ...editForm, is_recurring: e.target.checked })} className="rounded border-slate-700 bg-slate-950 text-blue-500 focus:ring-blue-500" />
+                <input type="checkbox" checked={editForm.is_recurring} onChange={(e) => setEditForm({ ...editForm, is_recurring: e.target.checked })} className="rounded border-slate-700 bg-slate-950 text-blue-500 focus:ring-blue-500" disabled={!canManage && editTask.assigned_to !== me?.id} />
                 <Repeat size={16} className="text-blue-400" /> Recurring Task
               </label>
               
               {editForm.is_recurring && (
                 <div className="mt-3 pl-6 animate-in fade-in slide-in-from-top-1">
                   <label className="block text-xs text-slate-400 mb-1">Frequency</label>
-                  <select value={editForm.recurrence_rule} onChange={(e) => setEditForm({ ...editForm, recurrence_rule: e.target.value })} className={formCls}>
+                  <select value={editForm.recurrence_rule} onChange={(e) => setEditForm({ ...editForm, recurrence_rule: e.target.value })} className={formCls} disabled={!canManage && editTask.assigned_to !== me?.id}>
                     <option value="daily">Every day</option>
                     <option value="weekly">Per week</option>
                     <option value="monthly">Per month</option>
@@ -1033,10 +1325,11 @@ function PlanContent() {
             </div>
 
             <div className="flex flex-col gap-2 pt-4 border-t border-slate-800">
-              {editTask.status !== "Verified" && (
+              {canManage && editTask.status !== "Verified" && (
                 <button 
                   onClick={() => {
                     setEvidenceTask(editTask);
+                    setEvidenceList([{ link: "", note: "" }]);
                     closeTaskModal();
                   }} 
                   className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg font-medium flex items-center justify-center gap-2"
@@ -1044,7 +1337,7 @@ function PlanContent() {
                   <CheckCircle2 size={18} /> Mark Complete / Upload Evidence
                 </button>
               )}
-              {editTask.status === "To Do" && (
+              {canManage && editTask.status === "To Do" && (
                 <button 
                   onClick={() => {
                     updateStatus(editTask.id, "In Progress");
@@ -1058,7 +1351,7 @@ function PlanContent() {
               <button 
                 type="button" 
                 onClick={handleEditSubmit} 
-                disabled={saving} 
+                disabled={saving || (!canManage && editTask.assigned_to !== me?.id)} 
                 className="w-full py-2.5 bg-slate-800 hover:bg-slate-700 text-white rounded-lg font-medium disabled:opacity-50"
               >
                 {saving ? <Loader2 className="animate-spin" size={18} /> : "Save Changes"}
@@ -1075,11 +1368,19 @@ function PlanContent() {
             <p className="text-sm text-slate-400 mb-4">
               {isManager ? "As a Manager, your submission will be automatically verified." : "Upload evidence for your manager to verify."}
             </p>
+            {error && <div className="mb-4 p-3 bg-red-500/10 border border-red-500/50 rounded-lg text-red-400 text-sm">{error}</div>}
             <form onSubmit={markComplete} className="space-y-4">
-              <div><label className="block text-sm font-medium text-slate-300 mb-1">Evidence Link (Optional)</label><input type="url" value={evidenceLink} onChange={(e) => setEvidenceLink(e.target.value)} className={formCls} /></div>
-              <div><label className="block text-sm font-medium text-slate-300 mb-1">Note (Optional)</label><textarea rows={3} value={evidenceComment} onChange={(e) => setEvidenceComment(e.target.value)} className={formCls} /></div>
-              <div className="flex gap-3 pt-2">
-                <button type="button" onClick={() => setEvidenceTask(null)} className="flex-1 py-2.5 bg-slate-800 text-white rounded-lg font-medium">Cancel</button>
+              {evidenceList.map((ev, i) => (
+                <div key={i} className="p-3 bg-slate-950 border border-slate-800 rounded-lg space-y-2 relative">
+                  <button type="button" onClick={() => setEvidenceList(list => list.filter((_, idx) => idx !== i))} className="absolute top-2 right-2 text-slate-500 hover:text-red-400"><X size={14}/></button>
+                  <div><label className="block text-xs font-medium text-slate-400 mb-1">Link {i + 1}</label><input type="url" value={ev.link} onChange={(e) => setEvidenceList(list => list.map((item, idx) => idx === i ? { ...item, link: e.target.value } : item))} className={inputCls} /></div>
+                  <div><label className="block text-xs font-medium text-slate-400 mb-1">Note {i + 1}</label><textarea rows={2} value={ev.note} onChange={(e) => setEvidenceList(list => list.map((item, idx) => idx === i ? { ...item, note: e.target.value } : item))} className={inputCls} /></div>
+                </div>
+              ))}
+              <button type="button" onClick={() => setEvidenceList(list => [...list, { link: "", note: "" }])} className="text-xs text-blue-400 font-medium flex items-center gap-1 hover:text-blue-300"><Plus size={12}/> Add Another Evidence</button>
+
+              <div className="flex gap-3 pt-4 border-t border-slate-800">
+                <button type="button" onClick={() => { setEvidenceTask(null); setError(null); }} className="flex-1 py-2.5 bg-slate-800 text-white rounded-lg font-medium">Cancel</button>
                 <button type="submit" disabled={submittingEvidence} className="flex-1 py-2.5 bg-emerald-600 text-white rounded-lg font-medium disabled:opacity-50">
                   {submittingEvidence ? <Loader2 className="animate-spin" size={18} /> : (isManager ? "Verify & Complete" : "Submit for Approval")}
                 </button>

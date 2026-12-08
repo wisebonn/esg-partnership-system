@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { ShieldCheck, UserCheck, ShieldAlert, Loader2, Save } from "lucide-react";
+import { ShieldCheck, UserCheck, ShieldAlert, Loader2 } from "lucide-react";
 import { createClient } from "@/app/utils/supabase";
 
 type Profile = { id: string; full_name: string | null; role: string | null; can_approve: boolean | null };
@@ -31,8 +31,9 @@ export default function SettingsPage() {
   }, [supabase]);
 
   const toggleApproval = async (targetId: string, currentStatus: boolean) => {
-    if (me?.role !== "manager" && !me?.can_approve) {
-      setError("Only the Manager or delegated approvers can change this.");
+    // STRICT LOCK: Only managers can toggle
+    if (me?.role !== "manager") {
+      setError("Only Managers can delegate approval rights.");
       return;
     }
     setUpdating(targetId);
@@ -52,7 +53,7 @@ export default function SettingsPage() {
 
   if (loading) return <div className="p-12 flex justify-center"><Loader2 className="animate-spin text-blue-500" size={28} /></div>;
 
-  const isManager = me?.role === "manager" || me?.can_approve === true;
+  const isManager = me?.role === "manager";
 
   return (
     <div className="space-y-6 max-w-5xl mx-auto pb-10">

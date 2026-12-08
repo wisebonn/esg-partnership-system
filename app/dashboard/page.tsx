@@ -2,9 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation"; // <-- ADDED IMPORT
-import {
-  Activity, ArrowUpRight, CheckCircle2, Clock, Loader2, ShieldAlert, TrendingUp, Users,
+import { 
+  Activity, ArrowUpRight, CheckCircle2, Clock, Loader2, ShieldAlert, TrendingUp, Users, Leaf, Globe
 } from "lucide-react";
 import { createClient } from "@/app/utils/supabase";
 import { SCORE_PERIODS, type ScorePeriod } from "@/app/utils/constants";
@@ -16,7 +15,6 @@ import {
 import { useRealtimeSync } from "@/app/utils/useRealtime";
 import { DonutChart, BarChart } from "@/app/components/Charts";
 import KpiTracker from "@/app/components/KpiTracker";
-import VerificationAlert from "@/app/components/VerificationAlert";
 
 type Profile = { id: string; full_name: string | null; role: string | null; can_approve: boolean | null; };
 type Snapshot = { id: string; period: string; scope: string; scope_id: string | null; score: number; captured_at: string; };
@@ -25,7 +23,6 @@ type Partner = { id: string; category: string | null; };
 
 export default function DashboardPage() {
   const supabase = createClient();
-  const pathname = usePathname(); // <-- ADDED PATHNAME
   
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -37,6 +34,9 @@ export default function DashboardPage() {
   const [partners, setPartners] = useState<Partner[]>([]);
   const [period, setPeriod] = useState<ScorePeriod>("YTD");
   const [meId, setMeId] = useState<string | null>(null);
+
+  // Carbon Teaser State
+  const [carbonData, setCarbonData] = useState({ net: 0, percent: 0 });
 
   const fetchData = useCallback(async () => {
     setError(null);
@@ -66,6 +66,25 @@ export default function DashboardPage() {
       setSnapshots((snapRes.data ?? []) as Snapshot[]);
       setProjects((projRes.data ?? []) as Project[]);
       setPartners((partRes.data ?? []) as Partner[]);
+
+      // Fetch Carbon Data for Teaser
+      const { data: logs } = await supabase.from("consumption_logs").select("calculated_co2e, pillar_id");
+      const { data: pillars } = await supabase.from("pillars").select("id, name");
+      const { data: targetData } = await supabase.from("target_settings").select("target_reduction").limit(1).maybeSingle();
+      
+      if (logs && pillars) {
+        const treePillar = pillars.find(p => p.name.includes("Trees"));
+        const emissions = logs.filter(l => !treePillar || l.pillar_id !== treePillar.id).reduce((s, l) => s + Number(l.calculated_co2e), 0);
+        const trees = treePillar ? logs.filter(l => l.pillar_id === treePillar.id).reduce((s, l) => s + Number(l.calculated_co2e), 0) : 0;
+        const net = emissions - trees;
+        const targetVal = targetData?.target_reduction || 1000;
+        
+        // Calculate % to goal (this logic can be adjusted based on how you define "progress")
+        const percent = Math.min(Math.round((Math.abs(trees) / targetVal) * 100), 100);
+        
+        setCarbonData({ net, percent });
+      }
+
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load dashboard.");
     } finally {
@@ -73,10 +92,16 @@ export default function DashboardPage() {
     }
   }, [supabase]);
 
-  // FIXED: Added pathname to dependency array to trigger refetch on router.refresh()
   useEffect(() => {
     fetchData();
-  }, [fetchData, pathname]);
+  }, [fetchData]);
+
+  // Realtime Listener
+  useEffect(() => {
+    const handleUpdate = () => fetchData();
+    window.addEventListener("realtime-update", handleUpdate);
+    return () => window.removeEventListener("realtime-update", handleUpdate);
+  }, [fetchData]);
 
   useRealtimeSync();
 
@@ -167,7 +192,40 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      <VerificationAlert pendingCount={pendingCount} me={me} />
+      {/* FLAGSHIP TEASER WIDGET - LIVE NUMBERS & IMAGE */}
+      <div className="relative overflow-hidden rounded-2xl border border-emerald-500/30 shadow-lg group cursor-pointer transition-all hover:border-emerald-500/60">
+        <img src="https://images.unsplash.com/photo-1466611653911-95081537e5b7?q=80&w=1200&auto=format&fit=crop" alt="Wind Turbines" className="absolute inset-0 w-full h-full object-cover opacity-20 group-hover:opacity-30 transition-opacity duration-500" />
+        <div className="absolute inset-0 bg-gradient-to-r from-slate-950/90 via-slate-900/80 to-transparent"></div>
+        <Link href="/dashboard/flagship" className="absolute inset-0 z-10" />
+        <div className="p-6 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 relative z-0">
+          <div className="flex items-start gap-4">
+            <div className="p-3 bg-emerald-500/20 rounded-full backdrop-blur-md border border-emerald-500/30">
+              <Leaf className="h-6 w-6 text-emerald-400" />
+            </div>
+            <div>
+              <h3 className="text-lg font-semibold text-emerald-100 flex items-center gap-2">
+                Sustainability &amp; Carbon Impact
+                <span className="text-[10px] bg-emerald-500/20 text-emerald-300 px-2 py-0.5 rounded-full uppercase tracking-wider font-bold border border-emerald-500/30">Live</span>
+              </h3>
+              <p className="text-sm text-emerald-200/70 mt-1 max-w-xl">
+                Net Carbon Variance vs. Target (tCO₂e Abated &amp; % to Goal). Click to explore the flagship command center.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-col items-end gap-1">
+            <div className="text-2xl font-bold text-white tracking-tight drop-shadow-md">
+              {carbonData.net > 0 ? "+" : ""}{carbonData.net.toLocaleString(undefined, {maximumFractionDigits: 1})} <span className="text-sm font-medium text-emerald-400">tCO₂e</span>
+            </div>
+            <div className="w-48 h-2 bg-slate-900/80 rounded-full overflow-hidden border border-slate-800 mt-1 backdrop-blur-sm">
+               <div className="h-full bg-emerald-500 rounded-full shadow-[0_0_10px_rgba(16,185,129,0.8)]" style={{ width: `${carbonData.percent}%` }}></div>
+            </div>
+            <span className="text-[10px] text-emerald-300 font-medium">{carbonData.percent}% to Goal</span>
+          </div>
+          <div className="absolute right-4 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 transition-opacity">
+             <ArrowUpRight className="text-emerald-400" size={24} />
+          </div>
+        </div>
+      </div>
 
       <div className="grid gap-4 lg:grid-cols-3">
         <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 backdrop-blur-sm transition hover:-translate-y-1">
@@ -270,7 +328,6 @@ export default function DashboardPage() {
   );
 }
 
-// FIXED: Sparkline logic now handles single points and 0-100 scaling correctly
 function Sparkline({ points, labels }: { points: number[]; labels: string[] }) {
   const width = 240; const height = 60; const pad = 6;
   

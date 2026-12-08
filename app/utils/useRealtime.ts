@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect } from "react";
-import { useRouter } from "next/navigation";
 import { createClient } from "@/app/utils/supabase";
 
 // Use a global variable to track the channel outside the React lifecycle
@@ -9,7 +8,6 @@ let activeChannel: ReturnType<ReturnType<typeof createClient>["channel"]> | null
 
 export function useRealtimeSync() {
   const supabase = createClient();
-  const router = useRouter();
 
   useEffect(() => {
     // 1. If a channel already exists (e.g., from another component), don't create a new one.
@@ -18,28 +16,20 @@ export function useRealtimeSync() {
     // 2. Generate a unique channel name to avoid clashes
     const channelName = `epas-sync-${crypto.randomUUID()}`;
 
+    const triggerUpdate = () => {
+      // Dispatch a custom event that pages can listen to and re-fetch their local state
+      window.dispatchEvent(new Event("realtime-update"));
+    };
+
     const channel = supabase
       .channel(channelName)
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "tasks" },
-        () => router.refresh()
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "evidence" },
-        () => router.refresh()
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "profiles" },
-        () => router.refresh()
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "projects" },
-        () => router.refresh()
-      )
+      .on("postgres_changes", { event: "*", schema: "public", table: "tasks" }, triggerUpdate)
+      .on("postgres_changes", { event: "*", schema: "public", table: "evidence" }, triggerUpdate)
+      .on("postgres_changes", { event: "*", schema: "public", table: "profiles" }, triggerUpdate)
+      .on("postgres_changes", { event: "*", schema: "public", table: "projects" }, triggerUpdate)
+      .on("postgres_changes", { event: "*", schema: "public", table: "task_comments" }, triggerUpdate)
+      .on("postgres_changes", { event: "*", schema: "public", table: "meetings" }, triggerUpdate)
+      .on("postgres_changes", { event: "*", schema: "public", table: "project_sites" }, triggerUpdate)
       .subscribe();
 
     activeChannel = channel;
@@ -51,5 +41,5 @@ export function useRealtimeSync() {
         activeChannel = null;
       }
     };
-  }, [supabase, router]);
+  }, [supabase]);
 }

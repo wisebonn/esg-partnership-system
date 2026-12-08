@@ -2,15 +2,26 @@
 
 import { useEffect, useState } from "react";
 import { usePathname } from "next/navigation";
-import { Users, Plus, Trash2, Pencil, Loader2, ExternalLink, Phone, Mail, CheckCircle2, LayoutGrid, List, Activity, ArrowRight, ShieldAlert, X, DollarSign, CalendarCheck } from "lucide-react";
+import { 
+  Users, Plus, Trash2, Pencil, Loader2, ExternalLink, Phone, Mail, CheckCircle2, 
+  LayoutGrid, List, Activity, ArrowRight, ShieldAlert, X, DollarSign, CalendarCheck, User
+} from "lucide-react";
 import { createClient } from "@/app/utils/supabase";
 import { PARTNER_CATEGORIES } from "@/app/utils/constants";
 
 type Partner = {
-  id: string; name: string; category: string | null; contact_name: string | null;
-  contact_phone: string | null; contact_email: string | null; cost_sharing_ratio: string | null;
+  id: string; name: string; category: string | null; cost_sharing_ratio: string | null;
   partnership_terms: string | null; contract_value: number | null; zoho_link: string | null; 
   pipeline_stage: string | null;
+};
+
+type Contact = {
+  id?: string;
+  partner_id?: string;
+  name: string;
+  role: string;
+  phone: string;
+  email: string;
 };
 
 type LinkedProject = { id: string; name: string; status: string | null; approved_budget: number; partner_revenue: number; };
@@ -25,6 +36,7 @@ export default function PartnersPage() {
   
   const [loading, setLoading] = useState(true);
   const [partners, setPartners] = useState<Partner[]>([]);
+  const [contacts, setContacts] = useState<Record<string, Contact[]>>({});
   const [projects, setProjects] = useState<Record<string, LinkedProject[]>>({});
   const [timeline, setTimeline] = useState<Record<string, TimelineEvent[]>>({});
   
@@ -39,9 +51,11 @@ export default function PartnersPage() {
   const [selectedPartner, setSelectedPartner] = useState<Partner | null>(null);
 
   const [form, setForm] = useState({
-    name: "", category: "Corporate", contact_name: "", contact_phone: "", contact_email: "",
-    cost_sharing_ratio: "50/50", partnership_terms: "", contract_value: "", zoho_link: "", pipeline_stage: "Prospecting"
+    name: "", category: "Corporate", cost_sharing_ratio: "50/50", partnership_terms: "", contract_value: "", zoho_link: "", pipeline_stage: "Prospecting"
   });
+
+  // Multi-contact state for the modal
+  const [formContacts, setFormContacts] = useState<Contact[]>([{ name: "", role: "", phone: "", email: "" }]);
 
   const fetchData = async () => {
     setLoading(true);
@@ -49,6 +63,17 @@ export default function PartnersPage() {
     const { data: partData, error: partErr } = await supabase.from("partners").select("*").order("name");
     if (partErr) setError(partErr.message);
     else setPartners(partData || []);
+
+    // Fetch all contacts
+    const { data: contactData } = await supabase.from("partner_contacts").select("*");
+    if (contactData) {
+      const contactMap: Record<string, Contact[]> = {};
+      contactData.forEach((c: any) => {
+        if (!contactMap[c.partner_id]) contactMap[c.partner_id] = [];
+        contactMap[c.partner_id].push(c);
+      });
+      setContacts(contactMap);
+    }
 
     // Fetch projects and their sites to calculate approved budget
     const { data: projData } = await supabase.from("projects").select("id, name, status, partner_id").not("partner_id", "is", null);
@@ -96,18 +121,41 @@ export default function PartnersPage() {
 
   const openAdd = () => {
     setEditPartner(null);
-    setForm({ name: "", category: "Corporate", contact_name: "", contact_phone: "", contact_email: "", cost_sharing_ratio: "50/50", partnership_terms: "", contract_value: "", zoho_link: "", pipeline_stage: "Prospecting" });
+    setForm({ name: "", category: "Corporate", cost_sharing_ratio: "50/50", partnership_terms: "", contract_value: "", zoho_link: "", pipeline_stage: "Prospecting" });
+    setFormContacts([{ name: "", role: "", phone: "", email: "" }]);
     setIsModalOpen(true);
   };
 
   const openEdit = (p: Partner) => {
     setEditPartner(p);
     setForm({
-      name: p.name, category: p.category || "Corporate", contact_name: p.contact_name || "", contact_phone: p.contact_phone || "", contact_email: p.contact_email || "",
+      name: p.name, category: p.category || "Corporate", 
       cost_sharing_ratio: p.cost_sharing_ratio || "50/50", partnership_terms: p.partnership_terms || "",
       contract_value: p.contract_value?.toString() || "", zoho_link: p.zoho_link || "", pipeline_stage: p.pipeline_stage || "Prospecting"
     });
+    
+    // Load existing contacts into the form
+    const existingContacts = contacts[p.id] || [];
+    if (existingContacts.length > 0) {
+      setFormContacts(existingContacts.map(c => ({ id: c.id, name: c.name, role: c.role || "", phone: c.phone || "", email: c.email || "" })));
+    } else {
+      setFormContacts([{ name: "", role: "", phone: "", email: "" }]);
+    }
     setIsModalOpen(true);
+  };
+
+  const handleContactChange = (index: number, field: keyof Contact, value: string) => {
+    const updated = [...formContacts];
+    updated[index][field] = value;
+    setFormContacts(updated);
+  };
+
+  const addContactField = () => {
+    setFormContacts([...formContacts, { name: "", role: "", phone: "", email: "" }]);
+  };
+
+  const removeContactField = (index: number) => {
+    setFormContacts(formContacts.filter((_, i) => i !== index));
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -115,21 +163,51 @@ export default function PartnersPage() {
 
     const payload = {
       name: form.name.trim(), category: form.category, pipeline_stage: form.pipeline_stage,
-      contact_name: form.contact_name.trim() || null, contact_phone: form.contact_phone.trim() || null, contact_email: form.contact_email.trim() || null,
       cost_sharing_ratio: form.cost_sharing_ratio.trim() || null, partnership_terms: form.partnership_terms.trim() || null,
       contract_value: form.contract_value ? parseFloat(form.contract_value) : 0,
       zoho_link: form.zoho_link.trim() || null,
     };
 
-    if (editPartner) {
-      const { error } = await supabase.from("partners").update(payload).eq("id", editPartner.id);
-      if (error) setError(error.message);
-      else { setNotice("Partner updated."); setIsModalOpen(false); fetchData(); }
+    let partnerId = editPartner?.id;
+
+    if (partnerId) {
+      const { error } = await supabase.from("partners").update(payload).eq("id", partnerId);
+      if (error) { setError(error.message); setSaving(false); return; }
     } else {
-      const { error } = await supabase.from("partners").insert(payload);
-      if (error) setError(error.message);
-      else { setNotice("Partner added."); setIsModalOpen(false); fetchData(); }
+      const { data, error } = await supabase.from("partners").insert(payload).select("id").single();
+      if (error) { setError(error.message); setSaving(false); return; }
+      partnerId = data.id;
     }
+
+    // Handle Contacts Saving
+    if (partnerId) {
+      // 1. Delete contacts that were removed
+      const existingContactIds = (contacts[partnerId] || []).map(c => c.id);
+      const currentContactIds = formContacts.map(c => c.id).filter(Boolean) as string[];
+      const idsToDelete = existingContactIds.filter(id => !currentContactIds.includes(id));
+      
+      if (idsToDelete.length > 0) {
+        await supabase.from("partner_contacts").delete().in("id", idsToDelete);
+      }
+
+      // 2. Upsert the rest
+      const contactsToSave = formContacts.filter(c => c.name.trim() !== "").map(c => ({
+        id: c.id, // If id exists, it updates. If undefined, it inserts.
+        partner_id: partnerId,
+        name: c.name.trim(),
+        role: c.role.trim() || null,
+        phone: c.phone.trim() || null,
+        email: c.email.trim() || null
+      }));
+
+      if (contactsToSave.length > 0) {
+        await supabase.from("partner_contacts").upsert(contactsToSave);
+      }
+    }
+
+    setNotice(editPartner ? "Partner updated." : "Partner added.");
+    setIsModalOpen(false); 
+    fetchData(); 
     setSaving(false);
   };
 
@@ -141,7 +219,7 @@ export default function PartnersPage() {
 
   // --- CALCULATIONS ---
   let totalRevenue = 0;
-  let totalContractValue = 0; // Now reflects Approved Budget of linked projects
+  let totalContractValue = 0;
 
   Object.values(projects).forEach(projList => {
     projList.forEach(p => {
@@ -154,7 +232,7 @@ export default function PartnersPage() {
   Object.values(timeline).forEach(tList => totalInteractions += tList.length);
 
   let displayedPartners = partners;
-  if (actionFilter === "overdue") displayedPartners = partners.filter(p => !p.contact_name);
+  if (actionFilter === "overdue") displayedPartners = partners.filter(p => !contacts[p.id] || contacts[p.id].length === 0);
   if (actionFilter === "expiring") displayedPartners = partners.filter(p => p.pipeline_stage === "Renewal");
 
   return (
@@ -310,11 +388,20 @@ export default function PartnersPage() {
                   </div>
                 </div>
                 <div>
-                  <h3 className="text-xs font-semibold text-slate-500 uppercase mb-2">Key Contacts</h3>
-                  <div className="space-y-2 text-sm text-slate-300 bg-slate-950 p-3 rounded-lg border border-slate-800">
-                    <p className="font-medium text-white">{selectedPartner.contact_name || "No name provided"}</p>
-                    {selectedPartner.contact_email && <p className="flex items-center gap-2 text-xs text-slate-400"><Mail size={12}/> {selectedPartner.contact_email}</p>}
-                    {selectedPartner.contact_phone && <p className="flex items-center gap-2 text-xs text-slate-400"><Phone size={12}/> {selectedPartner.contact_phone}</p>}
+                  <h3 className="text-xs font-semibold text-slate-500 uppercase mb-2 flex justify-between items-center">
+                    Key Contacts
+                    <span className="bg-slate-800 text-slate-300 px-2 py-0.5 rounded-full text-[10px]">{(contacts[selectedPartner.id] || []).length}</span>
+                  </h3>
+                  <div className="space-y-3">
+                    {(contacts[selectedPartner.id] || []).length === 0 && <p className="text-xs text-slate-500 italic">No contacts added.</p>}
+                    {(contacts[selectedPartner.id] || []).map(c => (
+                      <div key={c.id} className="bg-slate-950 p-3 rounded-lg border border-slate-800">
+                        <p className="font-medium text-white text-sm">{c.name}</p>
+                        {c.role && <p className="text-[10px] text-blue-400 font-medium mb-1">{c.role}</p>}
+                        {c.email && <p className="flex items-center gap-2 text-xs text-slate-400 mt-1"><Mail size={12}/> {c.email}</p>}
+                        {c.phone && <p className="flex items-center gap-2 text-xs text-slate-400 mt-1"><Phone size={12}/> {c.phone}</p>}
+                      </div>
+                    ))}
                   </div>
                 </div>
                 {selectedPartner.zoho_link && (
@@ -420,17 +507,37 @@ export default function PartnersPage() {
                 </div>
                 <div><label className="text-xs text-slate-400 mb-1 block">Zoho Link</label><input value={form.zoho_link} onChange={e => setForm({...form, zoho_link: e.target.value})} className={formCls} /></div>
               </div>
-              <div className="grid grid-cols-3 gap-4">
-                <div><label className="text-xs text-slate-400 mb-1 block">Contact Name</label><input value={form.contact_name} onChange={e => setForm({...form, contact_name: e.target.value})} className={formCls} /></div>
-                <div><label className="text-xs text-slate-400 mb-1 block">Phone</label><input value={form.contact_phone} onChange={e => setForm({...form, contact_phone: e.target.value})} className={formCls} /></div>
-                <div><label className="text-xs text-slate-400 mb-1 block">Email</label><input type="email" value={form.contact_email} onChange={e => setForm({...form, contact_email: e.target.value})} className={formCls} /></div>
-              </div>
               <div className="grid grid-cols-2 gap-4">
                 <div><label className="text-xs text-slate-400 mb-1 block">Contract Value ($)</label><input type="number" value={form.contract_value} onChange={e => setForm({...form, contract_value: e.target.value})} className={formCls} /></div>
                 <div><label className="text-xs text-slate-400 mb-1 block">Cost Sharing Ratio</label><input value={form.cost_sharing_ratio} onChange={e => setForm({...form, cost_sharing_ratio: e.target.value})} className={formCls} /></div>
               </div>
               <div><label className="text-xs text-slate-400 mb-1 block">Partnership Terms / Notes</label><textarea rows={3} value={form.partnership_terms} onChange={e => setForm({...form, partnership_terms: e.target.value})} className={formCls} /></div>
-              <div className="flex gap-3 pt-2">
+              
+              {/* MULTI-CONTACT SECTION */}
+              <div className="pt-4 border-t border-slate-800">
+                <div className="flex justify-between items-center mb-3">
+                  <h3 className="text-sm font-semibold text-white flex items-center gap-2"><User size={16} className="text-blue-500"/> Contact Persons</h3>
+                  <button type="button" onClick={addContactField} className="text-xs text-blue-400 hover:text-blue-300 flex items-center gap-1"><Plus size={12}/> Add Contact</button>
+                </div>
+                
+                <div className="space-y-3">
+                  {formContacts.map((contact, index) => (
+                    <div key={index} className="p-3 bg-slate-950 border border-slate-800 rounded-lg space-y-3 relative group">
+                      <button type="button" onClick={() => removeContactField(index)} className="absolute top-2 right-2 text-slate-500 hover:text-red-400 opacity-0 group-hover:opacity-100 transition-opacity"><Trash2 size={14}/></button>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div><label className="text-[10px] text-slate-500 uppercase">Name</label><input value={contact.name} onChange={e => handleContactChange(index, "name", e.target.value)} className={formCls} placeholder="John Doe" /></div>
+                        <div><label className="text-[10px] text-slate-500 uppercase">Role / Title</label><input value={contact.role} onChange={e => handleContactChange(index, "role", e.target.value)} className={formCls} placeholder="Project Manager" /></div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div><label className="text-[10px] text-slate-500 uppercase">Email</label><input type="email" value={contact.email} onChange={e => handleContactChange(index, "email", e.target.value)} className={formCls} placeholder="john@example.com" /></div>
+                        <div><label className="text-[10px] text-slate-500 uppercase">Phone</label><input value={contact.phone} onChange={e => handleContactChange(index, "phone", e.target.value)} className={formCls} placeholder="+254..." /></div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex gap-3 pt-4">
                 <button type="button" onClick={() => setIsModalOpen(false)} className="flex-1 py-2.5 bg-slate-800 text-white rounded-lg font-medium">Cancel</button>
                 <button type="submit" disabled={saving} className="flex-1 py-2.5 bg-blue-600 text-white rounded-lg font-medium disabled:opacity-50">{saving ? <Loader2 className="animate-spin" size={18} /> : "Save Partner"}</button>
               </div>

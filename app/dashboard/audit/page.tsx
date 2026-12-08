@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { 
   AlertTriangle, CheckCircle2, Clock, Download, Loader2, ShieldAlert, 
-  ShieldCheck, XCircle, ExternalLink, X, Paperclip, MessageSquare, Search, User
+  ShieldCheck, XCircle, ExternalLink, X, Paperclip, MessageSquare, Search, User, Trash2
 } from "lucide-react";
 import { createClient } from "@/app/utils/supabase";
 import { SCORE_PERIODS, VERIFICATION_OVERFLOW_THRESHOLD, type ScorePeriod } from "@/app/utils/constants";
@@ -91,8 +91,7 @@ export default function AuditPage() {
   }, [evidence]);
 
   const predicate = useMemo(() => periodPredicate(period), [period]);
-  const canVerify = !!me && (me.role === "manager" || me.can_approve === true);
-
+  
   const rows: Row[] = useMemo(() => {
     return tasks.filter((t) => predicate(t)).map((t) => {
       const ev = evidenceByTaskId[t.id] ?? [];
@@ -116,18 +115,14 @@ export default function AuditPage() {
     });
   }, [tasks, evidenceByTaskId, predicate, profiles]);
 
-  // FIXED: Filter logic now correctly stacks the status filters and the search query
   const filteredRows = useMemo(() => {
     let result = rows;
     
-    // 1. Apply the status filter tabs first
     if (filter === "pending") result = result.filter((r) => r.flag === "pending");
     else if (filter === "greenwash") result = result.filter((r) => r.flag === "greenwash");
     else if (filter === "overdue") result = result.filter((r) => r.flag === "overdue");
     else if (filter === "verified") result = result.filter((r) => r.flag === "verified");
-    // "all" shows everything
     
-    // 2. Apply the search query on top of the filtered results
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
       result = result.filter(r => 
@@ -139,8 +134,13 @@ export default function AuditPage() {
     return result;
   }, [rows, filter, searchQuery]);
 
+  // Dynamic Math based on exact row flags
+  const pendingCount = useMemo(() => rows.filter(r => r.flag === "pending").length, [rows]);
+  const greenwashCount = useMemo(() => rows.filter(r => r.flag === "greenwash").length, [rows]);
+  const verifiedCount = useMemo(() => rows.filter(r => r.flag === "verified").length, [rows]);
+  const totalCount = rows.length;
+
   const score = useMemo(() => weightedScore(tasks, evidenceByTaskId, predicate), [tasks, evidenceByTaskId, predicate]);
-  const pendingCount = useMemo(() => pendingVerificationCount(tasks, evidenceByTaskId), [tasks, evidenceByTaskId]);
   const overflow = pendingCount > VERIFICATION_OVERFLOW_THRESHOLD;
 
   async function refetch() {
@@ -163,7 +163,6 @@ export default function AuditPage() {
   };
 
   async function handleApprove(taskId: string) {
-    if (!canVerify) return;
     setBusyId(taskId); setActionError(null);
     try {
       const unverified = taskEvidence.find(e => e.verified_by_manager !== true);
@@ -181,8 +180,16 @@ export default function AuditPage() {
     } finally { setBusyId(null); }
   }
 
+  async function handleDeleteEvidence(evidenceId: string) {
+    if (!confirm("Are you sure you want to delete this evidence?")) return;
+    setBusyId(evidenceId);
+    await supabase.from("evidence").delete().eq("id", evidenceId);
+    setTaskEvidence(prev => prev.filter(e => e.id !== evidenceId));
+    await refetch();
+    setBusyId(null);
+  }
+
   async function handleOverrideGreenwash(taskId: string) {
-    if (!canVerify) return;
     if (!confirm("Are you sure you want to override the greenwash flag? This will mark the task as Verified without system evidence.")) return;
     setBusyId(taskId); setActionError(null);
     try {
@@ -195,14 +202,14 @@ export default function AuditPage() {
   }
 
   const handleRejectSubmit = async () => {
-    if (!rejectTaskId || !canVerify || !rejectComment.trim()) return;
+    if (!rejectTaskId || !rejectComment.trim()) return;
     setRejecting(true); setActionError(null);
     try {
       const { error: taskErr } = await supabase.from("tasks").update({ status: "In Progress" }).eq("id", rejectTaskId);
       if (taskErr) throw taskErr;
 
       const { error: comErr } = await supabase.from("task_comments").insert({
-        task_id: rejectTaskId, user_id: me?.id, content: rejectComment.trim()
+        task_id: rejectTaskId, user_id: me?.id, content: "[REJECTED] " + rejectComment.trim()
       });
       if (comErr) throw comErr;
 
@@ -234,8 +241,6 @@ export default function AuditPage() {
         </div>
       </div>
 
-      {!canVerify && <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4 text-sm text-slate-300"><ShieldAlert className="mr-2 inline h-4 w-4 text-amber-400" /> You are viewing in read-only mode. Verification actions require manager rights or delegated approval.</div>}
-
       {overflow && (
         <div className="rounded-2xl border border-amber-500/40 bg-amber-500/10 p-5">
           <div className="flex items-start gap-3"><AlertTriangle className="mt-0.5 h-5 w-5 text-amber-400" /><div><p className="font-semibold text-amber-200">{pendingCount} tasks await verification.</p><p className="mt-1 text-sm text-amber-200/80">Threshold is {VERIFICATION_OVERFLOW_THRESHOLD}. Clear the backlog.</p></div></div>
@@ -245,11 +250,10 @@ export default function AuditPage() {
       <div className="grid gap-4 md:grid-cols-4">
         <Stat label="Dept score" value={`${score.score.toFixed(1)}%`} tone="emerald" />
         <Stat label="Pending" value={pendingCount.toString()} tone={overflow ? "amber" : "slate"} />
-        <Stat label="Greenwashed" value={score.greenwashedCount.toString()} tone={score.greenwashedCount > 0 ? "red" : "slate"} />
-        <Stat label="Verified" value={`${score.verifiedCount}/${score.taskCount}`} tone="slate" />
+        <Stat label="Greenwashed" value={greenwashCount.toString()} tone={greenwashCount > 0 ? "red" : "slate"} />
+        <Stat label="Verified" value={`${verifiedCount}/${totalCount}`} tone="slate" />
       </div>
 
-      {/* FILTERS & SEARCH */}
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 bg-slate-900/50 p-3 rounded-xl border border-slate-800">
         <div className="flex flex-wrap gap-2">
           {(["all", "pending", "greenwash", "overdue", "verified"] as const).map((key) => (
@@ -306,13 +310,13 @@ export default function AuditPage() {
                     {r.due_date && <p className="text-[10px]">Due: {new Date(r.due_date).toLocaleDateString()}</p>}
                   </td>
                   <td className="px-4 py-3">
-                    <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-200">{r.status ?? "—"}</span>
+                    <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[11px] text-slate-200">{r.status === "Pending Evidence" ? "Awaiting Approval" : r.status ?? "—"}</span>
                   </td>
                   <td className="px-4 py-3"><Flag flag={r.flag} /></td>
                   <td className="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
                     <div className="flex items-center justify-end gap-2">
                       <button onClick={() => handleOpenTask(r)} className="text-xs font-semibold text-blue-400 hover:text-blue-300 px-2 py-1">Review</button>
-                      {r.flag === "greenwash" && canVerify && (
+                      {r.flag === "greenwash" && (
                         <button onClick={() => handleOverrideGreenwash(r.id)} className="text-xs font-semibold text-amber-400 hover:text-amber-300 px-2 py-1">Override</button>
                       )}
                     </div>
@@ -324,7 +328,6 @@ export default function AuditPage() {
         </div>
       </div>
 
-      {/* TASK DETAIL MODAL */}
       {selectedTask && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-3xl shadow-2xl flex flex-col max-h-[90vh]">
@@ -351,12 +354,20 @@ export default function AuditPage() {
               </div>
 
               <div className="space-y-3">
-                <h3 className="text-sm font-semibold text-slate-300 border-b border-slate-800 pb-2">Submitted Evidence</h3>
+                <h3 className="text-sm font-semibold text-slate-300 border-b border-slate-800 pb-2 flex justify-between items-center">
+                  Submitted Evidence
+                  {selectedTask.flag === "verified" && <span className="text-xs text-emerald-400 font-normal">Locked (Verified)</span>}
+                </h3>
                 {loadingEvidence ? <Loader2 className="animate-spin text-blue-500" /> : taskEvidence.length === 0 ? <p className="text-slate-500 text-sm italic">No evidence attached yet.</p> : taskEvidence.map((ev) => (
                   <div key={ev.id} className="p-3 bg-slate-950 border border-slate-800 rounded-lg flex flex-col gap-2">
                     <div className="flex justify-between items-center">
                       <p className="text-xs text-slate-400">Uploaded {ev.uploaded_at ? new Date(ev.uploaded_at).toLocaleDateString() : "N/A"}</p>
-                      {ev.verified_by_manager && <span className="text-[10px] bg-emerald-500/20 text-emerald-400 px-2 py-0.5 rounded-full">Verified</span>}
+                      <div className="flex gap-2 items-center">
+                        {ev.verified_by_manager && <span className="text-[10px] bg-emerald-500/20 text-emerald-400 px-2 py-0.5 rounded-full">Verified</span>}
+                        {!ev.verified_by_manager && selectedTask.flag !== "verified" && (
+                          <button onClick={() => handleDeleteEvidence(ev.id)} className="text-red-400 hover:text-red-300 p-1" title="Delete Evidence"><Trash2 size={14}/></button>
+                        )}
+                      </div>
                     </div>
                     {ev.evidence_link && <a href={ev.evidence_link} target="_blank" className="text-sm text-blue-400 hover:underline flex items-center gap-1"><ExternalLink size={14}/> Open Link</a>}
                     {ev.file_url && <a href={ev.file_url} target="_blank" className="text-sm text-blue-400 hover:underline flex items-center gap-1"><Paperclip size={14}/> Open File</a>}
@@ -367,7 +378,13 @@ export default function AuditPage() {
               <div className="space-y-3">
                 <h3 className="text-sm font-semibold text-slate-300 border-b border-slate-800 pb-2">Staff Comments</h3>
                 {taskComments.length === 0 ? <p className="text-slate-500 text-sm italic">No comments left.</p> : taskComments.map(c => (
-                  <div key={c.id} className="p-3 bg-slate-950 border border-slate-800 rounded-lg text-sm text-slate-300"><MessageSquare size={14} className="inline mr-2 text-slate-500" />{c.content}</div>
+                  <div key={c.id} className="p-3 bg-slate-950 border border-slate-800 rounded-lg text-sm text-slate-300">
+                    {c.content.startsWith("[REJECTED]") ? (
+                      <span className="text-red-400 font-medium"><ShieldAlert size={14} className="inline mr-2" />{c.content.replace("[REJECTED]", "Manager Rejected:")}</span>
+                    ) : (
+                      <span><MessageSquare size={14} className="inline mr-2 text-slate-500" />{c.content}</span>
+                    )}
+                  </div>
                 ))}
               </div>
             </div>
@@ -375,7 +392,7 @@ export default function AuditPage() {
             <div className="p-6 border-t border-slate-800 flex justify-between items-center bg-slate-950/50 rounded-b-2xl">
               <button onClick={() => setSelectedTask(null)} className="px-4 py-2 bg-slate-800 text-white text-sm rounded-lg">Close</button>
               
-              {canVerify && selectedTask.flag !== "verified" && (
+              {selectedTask.flag !== "verified" && (
                 <div className="flex gap-3">
                   {selectedTask.flag === "pending" && (
                     <button onClick={() => setRejectTaskId(selectedTask.id)} className="px-4 py-2 border border-red-600/60 text-red-300 text-sm rounded-lg hover:bg-red-600/10 flex items-center gap-2"><XCircle size={16} /> Reject</button>
@@ -390,7 +407,6 @@ export default function AuditPage() {
         </div>
       )}
 
-      {/* REJECTION MODAL */}
       {rejectTaskId && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-lg shadow-2xl flex flex-col">

@@ -4,7 +4,7 @@ import { useEffect, useState, Suspense } from "react";
 import { createClient } from "@/app/utils/supabase";
 import { 
   ChevronLeft, Loader2, Calendar, CheckCircle2, DollarSign, Briefcase, 
-  TrendingUp, Edit, Trash2, X, Save, FileText, Printer, Plus, AlertTriangle, Link as LinkIcon, ExternalLink
+  TrendingUp, Edit, Trash2, X, Save, FileText, Printer, Plus, AlertTriangle, Link as LinkIcon, ExternalLink, Users, Clock
 } from "lucide-react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
@@ -18,10 +18,54 @@ type Site = { id: string; name: string; location: string; approved_quote: number
 type Task = { id: string; title: string; status: string; phase?: string | null; weight: number; period: string | null; assigned_to?: string | null; };
 type Evidence = { id: string; task_id: string; evidence_link: string | null; file_url: string | null; };
 type Profile = { id: string; full_name: string | null };
+type Meeting = { id: string; title: string; date: string | null; category: string | null; };
 
-const PHASES = ["Assessment", "Procurement", "Installation", "Commissioning", "Reconciliation"];
 const formCls = "w-full bg-slate-950 border border-slate-800 rounded-lg py-2 px-3 text-sm text-white focus:outline-none focus:border-blue-500";
 const labelCls = "text-xs text-slate-400 mb-1 block";
+
+// --- DYNAMIC LIFECYCLE DEFINITIONS ---
+const LIFECYCLE_MAP: Record<string, { stages: string[], defaultTasks: Record<string, string[]> }> = {
+  "CSR Project": {
+    stages: ["Assessment", "Procurement", "Installation", "Commissioning", "Reconciliation"],
+    defaultTasks: {
+      "Assessment": ["Project Kick-off & Partner Meeting", "Conduct Needs Assessment"],
+      "Procurement": ["Procure Materials", "Select Contractor"],
+      "Installation": ["Mobilize Team", "Execute Installation"],
+      "Commissioning": ["System Testing", "Handover to Community"],
+      "Reconciliation": ["Final Project Report", "Financial Reconciliation"]
+    }
+  },
+  "Grant Project (RBF/OBA)": {
+    stages: ["Contracting & Baseline", "Pre-Financed Execution", "Output Delivery & QA", "Independent Verification (IVA)", "Claim & Disbursement"],
+    defaultTasks: {
+      "Contracting & Baseline": ["Sign Grant Agreement & Define DLIs", "Baseline Beneficiary Audit", "Register Sites on Donor Portal"],
+      "Pre-Financed Execution": ["Secure Bridge Financing", "Procure Equipment", "Mobilize Field Teams"],
+      "Output Delivery & QA": ["Complete Physical Installation", "Collect KYC & GPS Data", "Internal QA Inspection"],
+      "Independent Verification (IVA)": ["Submit Verification Dossier", "Facilitate IVA Field Audit", "Resolve IVA Queries"],
+      "Claim & Disbursement": ["Receive IVA Certificate", "Submit Subsidy Payment Claim", "Reconcile Disbursement"]
+    }
+  },
+  "Grant Project (MBG/Matching)": {
+    stages: ["Grant Inception & Co-Funding", "Compliant Procurement", "Implementation & Milestones", "Monitoring & Evaluation (M&E)", "Donor Audit & Closeout"],
+    defaultTasks: {
+      "Grant Inception & Co-Funding": ["Sign Grant Agreement", "Deposit Matching Contribution", "Conduct ESIA / NEMA Compliance"],
+      "Compliant Procurement": ["Solicit 3 Vendor Quotes", "Issue Purchase Orders", "Deliver Materials & Sign GRNs"],
+      "Implementation & Milestones": ["Execute Civil Works", "Community Sensitization", "Submit Mid-Term Report"],
+      "Monitoring & Evaluation (M&E)": ["Beneficiary Impact Survey", "Commission System", "Compile Donor Visibility Evidence"],
+      "Donor Audit & Closeout": ["External Financial Audit", "Submit Final Narrative Report", "Process Final Retention Tranche"]
+    }
+  },
+  "Internal Project": {
+    stages: ["Business Case & Scoping", "Budget & Resource Allocation", "Execution & Build", "Testing & UAT", "Operational Handover & ROI Review"],
+    defaultTasks: {
+      "Business Case & Scoping": ["Draft Project Charter", "Technical Feasibility Assessment", "Obtain Executive Sign-Off"],
+      "Budget & Resource Allocation": ["Approve CapEx/OpEx Budget", "Assign Project Lead", "Procure Hardware/Software"],
+      "Execution & Build": ["Execute Development/Construction", "Weekly Sprint Reviews", "Draft SOPs"],
+      "Testing & UAT": ["Perform QA & Stress Testing", "Staff Training", "Resolve Bugs"],
+      "Operational Handover & ROI Review": ["Go-Live Handover", "Reconcile Final Spend", "90-Day ROI Review"]
+    }
+  }
+};
 
 export default function ProjectDetailsPage() {
   return (
@@ -43,6 +87,7 @@ function ProjectDetailsContent() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [evidence, setEvidence] = useState<Evidence[]>([]);
   const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [meetings, setMeetings] = useState<Meeting[]>([]); // NEW
   const [error, setError] = useState<string | null>(null);
   const [showReport, setShowReport] = useState(false);
 
@@ -81,10 +126,21 @@ function ProjectDetailsContent() {
     const { data: pData } = await supabase.from("profiles").select("id, full_name");
     if (pData) setProfiles(pData);
 
+    // NEW: Fetch meetings linked to this project
+    const { data: mData } = await supabase.from("meetings").select("id, title, date, category").eq("project_id", id).order("date", { ascending: false });
+    if (mData) setMeetings(mData as Meeting[]);
+
     setLoading(false);
   };
 
   useEffect(() => { fetchData(); }, [id]);
+
+  // Realtime listener for live updates on this page
+  useEffect(() => {
+    const handleUpdate = () => fetchData();
+    window.addEventListener("realtime-update", handleUpdate);
+    return () => window.removeEventListener("realtime-update", handleUpdate);
+  }, []);
 
   // --- ACTIONS ---
   const handleUpdateProject = async (e: React.FormEvent) => {
@@ -154,7 +210,7 @@ function ProjectDetailsContent() {
     fetchData();
   };
 
-  // --- BLUF REPORT GENERATOR ---
+  // --- REPORT GENERATOR (WITH PRINT COLORS) ---
   const generateReport = () => {
     if (!project) return;
     
@@ -170,10 +226,10 @@ function ProjectDetailsContent() {
     const budgetPercent = totalBudget > 0 ? Math.round((totalCost / totalBudget) * 100) : 0;
     const isOverBudget = totalCost > totalBudget;
     
-    const scopeRag = scopePercent === 100 ? "green" : scopePercent >= 50 ? "amber" : "red";
-    const budgetRag = isOverBudget ? "red" : budgetPercent >= 90 ? "amber" : "green";
+    const scopeColor = scopePercent === 100 ? "#10b981" : scopePercent >= 50 ? "#f59e0b" : "#ef4444";
+    const budgetColor = isOverBudget ? "#ef4444" : budgetPercent >= 90 ? "#f59e0b" : "#10b981";
     const isPastDue = project.target_end_date && new Date(project.target_end_date) < new Date();
-    const scheduleRag = isPastDue && scopePercent < 100 ? "red" : scopePercent >= 90 ? "green" : "amber";
+    const scheduleColor = isPastDue && scopePercent < 100 ? "#ef4444" : scopePercent >= 90 ? "#10b981" : "#f59e0b";
 
     const blockedTasks = tasks.filter(t => t.status === "Blocked");
     const accomplishments = tasks.filter(t => t.status === "Verified").slice(0, 5);
@@ -190,19 +246,17 @@ function ProjectDetailsContent() {
           h2 { color: #1e3a8a; margin-top: 30px; border-bottom: 1px solid #e5e7eb; padding-bottom: 5px; font-size: 1.2em; text-transform: uppercase; letter-spacing: 0.05em; }
           ul { margin-top: 10px; padding-left: 20px; }
           li { margin-bottom: 8px; }
-          .rag-container { display: flex; gap: 20px; margin: 20px 0; }
-          .rag-box { flex: 1; padding: 15px; border-radius: 8px; text-align: center; font-weight: bold; color: white; }
-          .rag-green { background-color: #10b981; }
-          .rag-amber { background-color: #f59e0b; }
-          .rag-red { background-color: #ef4444; }
+          .status-container { display: flex; gap: 20px; margin: 20px 0; }
+          .status-box { flex: 1; padding: 15px; border-radius: 8px; text-align: center; font-weight: bold; color: white; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; color-adjust: exact !important; }
           .metrics-table { width: 100%; border-collapse: collapse; margin-top: 15px; }
           .metrics-table th, .metrics-table td { padding: 10px; text-align: left; border-bottom: 1px solid #e5e7eb; }
           .metrics-table th { background-color: #f9fafb; color: #374151; font-weight: 600; }
-          .raid-box { background: #fef2f2; border-left: 4px solid #ef4444; padding: 15px; margin-top: 15px; border-radius: 4px; }
+          .raid-box { background: #fef2f2; border-left: 4px solid #ef4444; padding: 15px; margin-top: 15px; border-radius: 4px; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
           .raid-box h3 { color: #991b1b; margin: 0 0 10px 0; font-size: 1em; }
-          .badge { display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 0.8em; font-weight: bold; }
+          .badge { display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 0.8em; font-weight: bold; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
           .bg-red { background: #fee2e2; color: #991b1b; }
           .bg-green { background: #d1fae5; color: #065f46; }
+          .legend { margin-top: 10px; font-size: 0.8em; color: #6b7280; display: flex; gap: 15px; justify-content: center; }
         </style>
       </head>
       <body>
@@ -213,18 +267,23 @@ function ProjectDetailsContent() {
           <strong>Report Date:</strong> ${new Date().toLocaleDateString()}
         </div>
 
-        <h2>1. Executive Summary (BLUF)</h2>
+        <h2>1. Executive Summary</h2>
         <ul>
-          <li><strong>Overall Health:</strong> The project is currently <strong>${scopePercent}% complete</strong> and is <strong>${budgetRag === "red" ? "OVER BUDGET" : "WITHIN BUDGET"}</strong>.</li>
+          <li><strong>Overall Health:</strong> The project is currently <strong>${scopePercent}% complete</strong> and is <strong>${isOverBudget ? "OVER BUDGET" : "WITHIN BUDGET"}</strong>.</li>
           <li><strong>Key Wins:</strong> Successfully completed ${completedTasks} tasks including ${accomplishments.length > 0 ? accomplishments[0].title : "initial milestones"}.</li>
           <li><strong>Roadblocks:</strong> ${blockedTasks.length > 0 ? `<strong>${blockedTasks.length} tasks are currently blocked.</strong> Immediate attention required.` : "No critical blockers at this time."}</li>
         </ul>
 
-        <h2>2. RAG Status Dashboard</h2>
-        <div class="rag-container">
-          <div class="rag-box rag-${scheduleRag}">Schedule</div>
-          <div class="rag-box rag-${budgetRag}">Budget</div>
-          <div class="rag-box rag-${scopeRag}">Scope</div>
+        <h2>2. Status Dashboard</h2>
+        <div class="status-container">
+          <div class="status-box" style="background-color: ${scheduleColor};">Schedule</div>
+          <div class="status-box" style="background-color: ${budgetColor};">Budget</div>
+          <div class="status-box" style="background-color: ${scopeColor};">Scope</div>
+        </div>
+        <div class="legend">
+          <span>🟢 Green: On Track / Completed</span>
+          <span>🟡 Amber: At Risk / Delayed</span>
+          <span>🔴 Red: Critical / Over Budget</span>
         </div>
 
         <h2>3. Key Metrics & Variance</h2>
@@ -290,6 +349,10 @@ function ProjectDetailsContent() {
   if (loading) return <div className="p-12 flex justify-center"><Loader2 className="animate-spin text-blue-500" size={32} /></div>;
   if (!project) return <div className="p-12 text-center text-red-400">Project not found.</div>;
 
+  // --- GET DYNAMIC LIFECYCLE ---
+  const lifecycle = LIFECYCLE_MAP[project.project_type] || LIFECYCLE_MAP["CSR Project"];
+  const PHASES = lifecycle.stages;
+
   // --- FINANCIALS ---
   const totalBudget = sites.reduce((sum, s) => sum + Number(s.approved_quote || 0), 0);
   const totalCost = sites.reduce((sum, s) => sum + Number(s.actual_spend || 0), 0);
@@ -308,7 +371,8 @@ function ProjectDetailsContent() {
     let total = phaseTasks.length;
     
     let isLocked = false;
-    if (phase === "Reconciliation" && !allSitesHaveCost) {
+    const lastPhase = PHASES[PHASES.length - 1];
+    if (phase === lastPhase && !allSitesHaveCost) {
       isLocked = true;
       if (completed === total && total > 0) completed = total - 1; 
     }
@@ -338,7 +402,8 @@ function ProjectDetailsContent() {
         <div>
           <div className="flex items-center gap-3">
             <h1 className="text-2xl font-bold text-white">{project.name}</h1>
-            <span className="text-xs px-2 py-0.5 rounded-full bg-blue-900/30 text-blue-400 border border-blue-800/50">{project.status}</span>
+            <span className="text-xs px-2 py-0.5 rounded-full bg-blue-900/30 text-blue-400 border border-blue-800/50">{project.project_type}</span>
+            <span className="text-xs px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">{project.status}</span>
             {project.tie_to_plan && <span className="text-xs px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">Tied to Plan: {project.period}</span>}
             <button onClick={() => setIsEditProjectOpen(true)} className="text-slate-400 hover:text-white ml-2"><Edit size={16} /></button>
           </div>
@@ -397,7 +462,12 @@ function ProjectDetailsContent() {
         <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-6">
           <div className="flex justify-between items-center mb-4">
             <h2 className="text-sm font-semibold text-white uppercase tracking-wide">Project Tasks</h2>
-            <button onClick={() => { setEditingTask({ phase: "Assessment" }); setIsTaskModalOpen(true); }} className="text-xs text-blue-400 hover:text-blue-300 flex items-center gap-1"><Plus size={12}/> Add Task</button>
+            <button onClick={() => { 
+              const firstStage = PHASES[0];
+              const defaultTitle = lifecycle.defaultTasks[firstStage]?.[0] || "";
+              setEditingTask({ phase: firstStage, title: defaultTitle }); 
+              setIsTaskModalOpen(true); 
+            }} className="text-xs text-blue-400 hover:text-blue-300 flex items-center gap-1"><Plus size={12}/> Add Task</button>
           </div>
           <div className="space-y-6 max-h-[500px] overflow-y-auto pr-2">
             {phaseProgress.map(phase => (
@@ -422,7 +492,7 @@ function ProjectDetailsContent() {
                                   <LinkIcon size={10} /> Evidence
                                 </a>
                               )}
-                              <span className={`text-[10px] px-2 py-1 rounded-full ${t.status === "Verified" ? "bg-emerald-500/20 text-emerald-400" : "bg-slate-800 text-slate-400"}`}>{t.status}</span>
+                              <span className={`text-[10px] px-2 py-1 rounded-full ${t.status === "Verified" ? "bg-emerald-500/20 text-emerald-400" : "bg-slate-800 text-slate-400"}`}>{t.status === "Pending Evidence" ? "Awaiting Approval" : t.status}</span>
                               <button onClick={() => { setEditingTask(t); setIsTaskModalOpen(true); }} className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-blue-400"><Edit size={12}/></button>
                               <button onClick={() => handleDeleteTask(t.id)} className="opacity-0 group-hover:opacity-100 text-slate-500 hover:text-red-400"><Trash2 size={12}/></button>
                             </div>
@@ -477,6 +547,29 @@ function ProjectDetailsContent() {
         </div>
       </div>
 
+      {/* NEW: LINKED MEETINGS COLUMN */}
+      <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-6">
+        <h2 className="text-sm font-semibold text-white uppercase tracking-wide mb-4 flex items-center gap-2">
+          <Users size={16} className="text-blue-500"/> Linked Meetings
+        </h2>
+        {meetings.length === 0 ? (
+          <p className="text-sm text-slate-500 italic">No meetings linked to this project yet. Go to the Meeting Hub to log one.</p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {meetings.map(m => (
+              <div key={m.id} className="p-4 bg-slate-950 border border-slate-800 rounded-lg flex flex-col gap-2 hover:border-blue-500/30 transition-colors">
+                <div className="flex justify-between items-start">
+                  <p className="text-sm font-medium text-white">{m.title}</p>
+                  <span className="text-[10px] bg-purple-900/40 text-purple-400 px-2 py-0.5 rounded-full border border-purple-800/50">{m.category}</span>
+                </div>
+                <p className="text-xs text-slate-400 flex items-center gap-1"><Clock size={12}/> {m.date ? new Date(m.date).toLocaleDateString() : "No date"}</p>
+                <Link href={`/dashboard/meetings`} className="text-xs text-blue-400 hover:text-blue-300 font-medium mt-2">View in Meeting Hub &rarr;</Link>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
       {/* --- MODALS --- */}
 
       {/* Generate Report Modal */}
@@ -484,11 +577,11 @@ function ProjectDetailsContent() {
         <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-2xl shadow-2xl p-6 flex flex-col max-h-[90vh]">
             <div className="flex justify-between items-center mb-4">
-              <h2 className="text-lg font-semibold text-white flex items-center gap-2"><FileText size={20} className="text-blue-500"/> Executive BLUF Report</h2>
+              <h2 className="text-lg font-semibold text-white flex items-center gap-2"><FileText size={20} className="text-blue-500"/> Executive Report</h2>
               <button onClick={() => setShowReport(false)} className="text-slate-400 hover:text-white"><X size={20}/></button>
             </div>
             <div className="flex-1 overflow-y-auto space-y-4 text-sm text-slate-300 pr-2">
-              <p>This will generate a professional, executive-ready report using the <strong>BLUF (Bottom Line Up Front)</strong> methodology. It includes RAG status, Planned vs Actual variance, and a RAID log.</p>
+              <p>This will generate a professional, executive-ready report. It includes Status Dashboard, Planned vs Actual variance, and a RAID log.</p>
             </div>
             <div className="pt-4 border-t border-slate-800 mt-4 flex justify-end gap-3">
               <button onClick={() => setShowReport(false)} className="px-4 py-2 bg-slate-800 text-white rounded-lg font-medium">Cancel</button>
@@ -509,13 +602,13 @@ function ProjectDetailsContent() {
               <div><label className={labelCls}>Title</label><input required value={editingTask.title || ""} onChange={e => setEditingTask({...editingTask, title: e.target.value})} className={formCls} /></div>
               <div className="grid grid-cols-2 gap-3">
                 <div><label className={labelCls}>Phase</label>
-                  <select value={editingTask.phase || "Assessment"} onChange={e => setEditingTask({...editingTask, phase: e.target.value})} className={formCls}>
+                  <select value={editingTask.phase || PHASES[0]} onChange={e => setEditingTask({...editingTask, phase: e.target.value})} className={formCls}>
                     {PHASES.map(p => <option key={p} value={p}>{p}</option>)}
                   </select>
                 </div>
                 <div><label className={labelCls}>Status</label>
                   <select value={editingTask.status || "To Do"} onChange={e => setEditingTask({...editingTask, status: e.target.value})} className={formCls}>
-                    {["To Do", "In Progress", "Blocked", "Pending Evidence", "Verified"].map(s => <option key={s} value={s}>{s}</option>)}
+                    {["To Do", "In Progress", "Blocked", "Pending Evidence", "Verified"].map(s => <option key={s} value={s}>{s === "Pending Evidence" ? "Awaiting Approval" : s}</option>)}
                   </select>
                 </div>
               </div>
