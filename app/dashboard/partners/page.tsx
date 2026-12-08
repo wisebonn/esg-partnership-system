@@ -190,14 +190,14 @@ export default function PartnersPage() {
         await supabase.from("partner_contacts").delete().in("id", idsToDelete);
       }
 
-      // 2. Upsert the rest (FIXED TYPESCRIPT ERROR HERE)
+      // 2. Upsert the rest (PERMANENT TYPESCRIPT FIX HERE)
       const contactsToSave = formContacts.filter(c => c.name.trim() !== "").map(c => ({
-        id: c.id, // If id exists, it updates. If undefined, it inserts.
+        id: c.id,
         partner_id: partnerId,
         name: c.name.trim(),
-        role: (c.role || "").trim() || null,
-        phone: (c.phone || "").trim() || null,
-        email: (c.email || "").trim() || null
+        role: c.role ? c.role.trim() : null,
+        phone: c.phone ? c.phone.trim() : null,
+        email: c.email ? c.email.trim() : null
       }));
 
       if (contactsToSave.length > 0) {
