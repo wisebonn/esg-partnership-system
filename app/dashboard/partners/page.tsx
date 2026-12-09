@@ -25,7 +25,9 @@ type Contact = {
 };
 
 type LinkedProject = { id: string; name: string; status: string | null; approved_budget: number; partner_revenue: number; };
-type TimelineEvent = { id: string; title: string; date: string; type: 'meeting' | 'call'; category?: string | null; };
+
+// FIX 1: Changed date to allow null
+type TimelineEvent = { id: string; title: string; date: string | null; type: 'meeting' | 'call'; category?: string | null; };
 
 const formCls = "w-full bg-slate-950 border border-slate-800 rounded-lg py-2.5 px-4 text-white focus:outline-none focus:border-blue-500";
 const STAGES = ["Prospecting", "Discovery", "MOU Review", "Onboarding", "Active & Scaling", "Renewal"];
@@ -91,8 +93,8 @@ export default function PartnersPage() {
           id: p.id, 
           name: p.name, 
           status: p.status, 
-          approved_budget: approvedBudget,
-          partner_revenue: partnerRev 
+          approved_budget: Number(approvedBudget),
+          partner_revenue: Number(partnerRev)
         });
       });
       setProjects(projMap);
@@ -106,7 +108,8 @@ export default function PartnersPage() {
     const timelineMap: Record<string, TimelineEvent[]> = {};
     (meetRes.data || []).forEach((m: any) => {
       if (!timelineMap[m.partner_id]) timelineMap[m.partner_id] = [];
-      timelineMap[m.partner_id].push({ id: m.id, title: m.title, date: m.date, category: m.category, type: 'meeting' });
+      // FIX 2: Safely handle null category
+      timelineMap[m.partner_id].push({ id: m.id, title: m.title, date: m.date, category: m.category ? String(m.category) : null, type: 'meeting' });
     });
     (callRes.data || []).forEach((c: any) => {
       if (!timelineMap[c.partner_id]) timelineMap[c.partner_id] = [];
@@ -192,12 +195,12 @@ export default function PartnersPage() {
 
       // 2. Upsert the rest (PERMANENT TYPESCRIPT FIX HERE)
       const contactsToSave = formContacts.filter(c => c.name.trim() !== "").map(c => ({
-        id: c.id,
+        id: c.id || undefined,
         partner_id: partnerId,
         name: c.name.trim(),
-        role: c.role ? c.role.trim() : null,
-        phone: c.phone ? c.phone.trim() : null,
-        email: c.email ? c.email.trim() : null
+        role: c.role ? String(c.role).trim() : null,
+        phone: c.phone ? String(c.phone).trim() : null,
+        email: c.email ? String(c.email).trim() : null
       }));
 
       if (contactsToSave.length > 0) {
@@ -441,11 +444,16 @@ export default function PartnersPage() {
                   ) : (
                     <div className="space-y-4 relative before:absolute before:inset-0 before:ml-2 before:-translate-x-px before:h-full before:w-0.5 before:bg-slate-800">
                       {timeline[selectedPartner.id]
-                        .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+                        .sort((a, b) => {
+                          // FIX 3: Safe date sorting
+                          if (!a.date) return 1;
+                          if (!b.date) return -1;
+                          return new Date(b.date).getTime() - new Date(a.date).getTime();
+                        })
                         .map(m => (
                         <div key={m.id} className="relative pl-6">
                           <div className={`absolute left-0 top-1.5 w-4 h-4 rounded-full border-4 border-slate-900 -translate-x-1.5 ${m.type === 'meeting' ? 'bg-blue-500' : 'bg-emerald-500'}`}></div>
-                          <p className="text-xs text-slate-500 mb-1">{new Date(m.date).toLocaleDateString()} • {m.type === 'meeting' ? m.category : 'Call'}</p>
+                          <p className="text-xs text-slate-500 mb-1">{m.date ? new Date(m.date).toLocaleDateString() : "No date"} • {m.type === 'meeting' ? (m.category || "Meeting") : 'Call'}</p>
                           <p className="text-sm text-slate-200">{m.title}</p>
                         </div>
                       ))}
