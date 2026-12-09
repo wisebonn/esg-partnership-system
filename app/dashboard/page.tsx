@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { 
-  Activity, ArrowUpRight, CheckCircle2, Clock, Loader2, ShieldAlert, TrendingUp, Users, Leaf, Globe, Edit2, Save, X, Target
+  Activity, ArrowUpRight, CheckCircle2, Clock, Loader2, ShieldAlert, TrendingUp, Users, Leaf, Target, Edit2, Save, X
 } from "lucide-react";
 import { createClient } from "@/app/utils/supabase";
 import { SCORE_PERIODS, type ScorePeriod } from "@/app/utils/constants";
@@ -202,8 +202,7 @@ export default function DashboardPage() {
   };
 
   const getKeyCurrentValue = (key: KeyNumber) => {
-    if (key.title.toLowerCase().includes("revenue from partnerships")) {
-      // Auto-calculate from projects tied to this key
+    if (key.title.toLowerCase().includes("revenue generated from partnerships")) {
       const linkedProjects = projects.filter(p => p.linked_key_id === key.id);
       const linkedProjectIds = linkedProjects.map(p => p.id);
       const total = projectSites.filter(s => linkedProjectIds.includes(s.project_id)).reduce((sum, s) => sum + (Number(s.partner_revenue) || 0), 0);
@@ -352,7 +351,7 @@ export default function DashboardPage() {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {keyNumbers.map(k => {
             const current = getKeyCurrentValue(k);
-            const isRevenue = k.title.toLowerCase().includes("revenue from partnerships");
+            const isRevenue = k.title.toLowerCase().includes("revenue generated from partnerships");
             const progress = k.budget_2027 > 0 ? Math.min(Math.round((current / k.budget_2027) * 100), 100) : 0;
             
             return (
