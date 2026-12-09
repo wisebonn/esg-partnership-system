@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { 
-  Activity, ArrowUpRight, CheckCircle2, Clock, Loader2, ShieldAlert, TrendingUp, Users, Leaf, Globe, Edit2, Save, X
+  Activity, ArrowUpRight, CheckCircle2, Clock, Loader2, ShieldAlert, TrendingUp, Users, Leaf, Globe, Edit2, Save, X, Target
 } from "lucide-react";
 import { createClient } from "@/app/utils/supabase";
 import { SCORE_PERIODS, type ScorePeriod } from "@/app/utils/constants";
