@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { 
-  Activity, ArrowUpRight, CheckCircle2, Clock, Loader2, ShieldAlert, TrendingUp, Users, Leaf, Globe
+  Activity, ArrowUpRight, CheckCircle2, Clock, Loader2, ShieldAlert, TrendingUp, Users, Leaf, Globe, Edit2, Save, X
 } from "lucide-react";
 import { createClient } from "@/app/utils/supabase";
 import { SCORE_PERIODS, type ScorePeriod } from "@/app/utils/constants";
@@ -18,8 +18,12 @@ import KpiTracker from "@/app/components/KpiTracker";
 
 type Profile = { id: string; full_name: string | null; role: string | null; can_approve: boolean | null; };
 type Snapshot = { id: string; period: string; scope: string; scope_id: string | null; score: number; captured_at: string; };
-type Project = { id: string; status: string | null; };
+type Project = { id: string; status: string | null; linked_key_id: string | null; };
 type Partner = { id: string; category: string | null; };
+
+type KeyNumber = {
+  id: string; title: string; budget_2026: number; budget_2027: number; current_value: number;
+};
 
 export default function DashboardPage() {
   const supabase = createClient();
@@ -32,11 +36,18 @@ export default function DashboardPage() {
   const [snapshots, setSnapshots] = useState<Snapshot[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [partners, setPartners] = useState<Partner[]>([]);
+  const [keyNumbers, setKeyNumbers] = useState<KeyNumber[]>([]);
+  const [projectSites, setProjectSites] = useState<{project_id: string, partner_revenue: number}[]>([]);
+  
   const [period, setPeriod] = useState<ScorePeriod>("YTD");
   const [meId, setMeId] = useState<string | null>(null);
 
   // Carbon Teaser State
   const [carbonData, setCarbonData] = useState({ net: 0, percent: 0 });
+
+  // Edit Key Number State
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [editForm, setEditForm] = useState({ b2026: 0, b2027: 0, current: 0 });
 
   const fetchData = useCallback(async () => {
     setError(null);
@@ -44,13 +55,15 @@ export default function DashboardPage() {
       const { data: auth } = await supabase.auth.getUser();
       setMeId(auth?.user?.id ?? null);
 
-      const [tasksRes, evRes, profRes, snapRes, projRes, partRes] = await Promise.all([
+      const [tasksRes, evRes, profRes, snapRes, projRes, partRes, keyRes, siteRes] = await Promise.all([
         supabase.from("tasks").select("id,title,status,weight,period,due_date,assigned_to,project_id,task_type,greenwash_overridden"),
         supabase.from("evidence").select("id,task_id,verified_by_manager"),
         supabase.from("profiles").select("id,full_name,role,can_approve"),
         supabase.from("score_snapshots").select("id,period,scope,scope_id,score,captured_at").eq("scope", "department").order("captured_at", { ascending: true }),
-        supabase.from("projects").select("id, status"),
+        supabase.from("projects").select("id, status, linked_key_id"),
         supabase.from("partners").select("id, category"),
+        supabase.from("tasks").select("id, title, budget_2026, budget_2027, current_value").eq("task_type", "key_number"),
+        supabase.from("project_sites").select("project_id, partner_revenue")
       ]);
 
       if (tasksRes.error) throw tasksRes.error;
@@ -59,6 +72,8 @@ export default function DashboardPage() {
       if (snapRes.error) throw snapRes.error;
       if (projRes.error) throw projRes.error;
       if (partRes.error) throw partRes.error;
+      if (keyRes.error) throw keyRes.error;
+      if (siteRes.error) throw siteRes.error;
 
       setTasks((tasksRes.data ?? []) as TaskLite[]);
       setEvidence((evRes.data ?? []) as EvidenceLite[]);
@@ -66,6 +81,8 @@ export default function DashboardPage() {
       setSnapshots((snapRes.data ?? []) as Snapshot[]);
       setProjects((projRes.data ?? []) as Project[]);
       setPartners((partRes.data ?? []) as Partner[]);
+      setKeyNumbers((keyRes.data ?? []) as KeyNumber[]);
+      setProjectSites((siteRes.data ?? []) as any[]);
 
       // Fetch Carbon Data for Teaser
       const { data: logs } = await supabase.from("consumption_logs").select("calculated_co2e, pillar_id");
@@ -79,9 +96,7 @@ export default function DashboardPage() {
         const net = emissions - trees;
         const targetVal = targetData?.target_reduction || 1000;
         
-        // Calculate % to goal (this logic can be adjusted based on how you define "progress")
         const percent = Math.min(Math.round((Math.abs(trees) / targetVal) * 100), 100);
-        
         setCarbonData({ net, percent });
       }
 
@@ -96,7 +111,6 @@ export default function DashboardPage() {
     fetchData();
   }, [fetchData]);
 
-  // Realtime Listener
   useEffect(() => {
     const handleUpdate = () => fetchData();
     window.addEventListener("realtime-update", handleUpdate);
@@ -171,6 +185,33 @@ export default function DashboardPage() {
     return filtered.slice(-8);
   }, [snapshots, period]);
 
+  // Key Number Logic
+  const handleEditKey = (k: KeyNumber) => {
+    setEditingKey(k.id);
+    setEditForm({ b2026: k.budget_2026 || 0, b2027: k.budget_2027 || 0, current: k.current_value || 0 });
+  };
+
+  const handleSaveKey = async (id: string) => {
+    await supabase.from("tasks").update({
+      budget_2026: editForm.b2026,
+      budget_2027: editForm.b2027,
+      current_value: editForm.current
+    }).eq("id", id);
+    setEditingKey(null);
+    fetchData();
+  };
+
+  const getKeyCurrentValue = (key: KeyNumber) => {
+    if (key.title.toLowerCase().includes("revenue from partnerships")) {
+      // Auto-calculate from projects tied to this key
+      const linkedProjects = projects.filter(p => p.linked_key_id === key.id);
+      const linkedProjectIds = linkedProjects.map(p => p.id);
+      const total = projectSites.filter(s => linkedProjectIds.includes(s.project_id)).reduce((sum, s) => sum + (Number(s.partner_revenue) || 0), 0);
+      return total;
+    }
+    return key.current_value || 0;
+  };
+
   if (loading) {
     return <div className="flex min-h-[60vh] items-center justify-center"><Loader2 className="h-8 w-8 animate-spin text-blue-500" /></div>;
   }
@@ -192,7 +233,7 @@ export default function DashboardPage() {
         </div>
       </div>
 
-      {/* FLAGSHIP TEASER WIDGET - LIVE NUMBERS & IMAGE */}
+      {/* FLAGSHIP TEASER WIDGET */}
       <div className="relative overflow-hidden rounded-2xl border border-emerald-500/30 shadow-lg group cursor-pointer transition-all hover:border-emerald-500/60">
         <img src="https://images.unsplash.com/photo-1466611653911-95081537e5b7?q=80&w=1200&auto=format&fit=crop" alt="Wind Turbines" className="absolute inset-0 w-full h-full object-cover opacity-20 group-hover:opacity-30 transition-opacity duration-500" />
         <div className="absolute inset-0 bg-gradient-to-r from-slate-950/90 via-slate-900/80 to-transparent"></div>
@@ -300,6 +341,69 @@ export default function DashboardPage() {
             { label: "Multilateral", value: partners.filter(p => p.category === "Humanitarian / Multilateral").length },
             { label: "Supplier", value: partners.filter(p => p.category === "Supplier").length },
           ]} />
+        </div>
+      </div>
+
+      {/* KEY NUMBERS SECTION */}
+      <div className="space-y-4">
+        <div className="flex items-center justify-between">
+           <div className="flex items-center gap-2"><Target className="h-5 w-5 text-blue-500" /><h2 className="text-sm font-semibold uppercase tracking-wide text-slate-300">Key Numbers (Strategic Targets)</h2></div>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {keyNumbers.map(k => {
+            const current = getKeyCurrentValue(k);
+            const isRevenue = k.title.toLowerCase().includes("revenue from partnerships");
+            const progress = k.budget_2027 > 0 ? Math.min(Math.round((current / k.budget_2027) * 100), 100) : 0;
+            
+            return (
+              <div key={k.id} className="bg-slate-900/80 border border-slate-800 rounded-xl p-5 hover:border-blue-500/30 transition-colors">
+                <div className="flex justify-between items-start mb-4">
+                  <div className="flex items-center gap-3">
+                    <div className="p-2 bg-blue-500/10 rounded-lg"><Target className="text-blue-500" size={20}/></div>
+                    <h3 className="text-white font-semibold text-sm">{k.title}</h3>
+                  </div>
+                  {editingKey === k.id ? (
+                    <div className="flex gap-2">
+                       <button onClick={() => setEditingKey(null)} className="text-slate-400 hover:text-white"><X size={16}/></button>
+                       <button onClick={() => handleSaveKey(k.id)} className="text-emerald-400 hover:text-emerald-300"><Save size={16}/></button>
+                    </div>
+                  ) : (
+                    <button onClick={() => handleEditKey(k)} className="text-slate-500 hover:text-white"><Edit2 size={16}/></button>
+                  )}
+                </div>
+                
+                <div className="flex justify-between text-xs text-slate-400 mb-2">
+                  <span>Current</span>
+                  <span>2026 BUD (MKES)</span>
+                  <span>2027 BUD (MKES)</span>
+                </div>
+                <div className="flex justify-between items-center mb-3">
+                  {editingKey === k.id && !isRevenue ? (
+                    <input type="number" value={editForm.current} onChange={e => setEditForm({...editForm, current: Number(e.target.value)})} className="w-20 bg-slate-950 border border-slate-800 text-white px-2 py-1 rounded text-sm" />
+                  ) : (
+                    <span className="text-lg font-bold text-white">{current.toLocaleString()}</span>
+                  )}
+                  
+                  {editingKey === k.id ? (
+                    <input type="number" value={editForm.b2026} onChange={e => setEditForm({...editForm, b2026: Number(e.target.value)})} className="w-20 bg-slate-950 border border-slate-800 text-white px-2 py-1 rounded text-sm" />
+                  ) : (
+                    <span className="text-sm font-semibold text-slate-300">{k.budget_2026?.toLocaleString() || 0}</span>
+                  )}
+
+                  {editingKey === k.id ? (
+                    <input type="number" value={editForm.b2027} onChange={e => setEditForm({...editForm, b2027: Number(e.target.value)})} className="w-20 bg-slate-950 border border-slate-800 text-white px-2 py-1 rounded text-sm" />
+                  ) : (
+                    <span className="text-sm font-semibold text-amber-400">{k.budget_2027?.toLocaleString() || 0}</span>
+                  )}
+                </div>
+
+                <div className="w-full bg-slate-950 h-2 rounded-full overflow-hidden border border-slate-800">
+                  <div className="bg-blue-500 h-full rounded-full" style={{ width: `${progress}%` }} />
+                </div>
+                <div className="mt-1 text-right text-[10px] text-slate-500">{progress}% to 2027 Target</div>
+              </div>
+            );
+          })}
         </div>
       </div>
 

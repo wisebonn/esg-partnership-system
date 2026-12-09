@@ -79,7 +79,7 @@ export default function FlagshipPage() {
 
   // Modals
   const [isLogModalOpen, setIsLogModalOpen] = useState(false);
-  const [editingLogId, setEditingLogId] = useState<string | null>(null); // NEW
+  const [editingLogId, setEditingLogId] = useState<string | null>(null);
   const [savingLog, setSavingLog] = useState(false);
   const [logForm, setLogForm] = useState({ raw_quantity: "", period_start: "", period_end: "" });
   
@@ -94,7 +94,6 @@ export default function FlagshipPage() {
   const [isTargetModalOpen, setIsTargetModalOpen] = useState(false);
   const [targetForm, setTargetForm] = useState({ target_name: "", target_reduction: 0, target_year: 2030 });
 
-  // Custom Initiative Modal State
   const [isCustomInitModalOpen, setIsCustomInitModalOpen] = useState(false);
   const [customInitForm, setCustomInitForm] = useState({ title: "", description: "", target_value: "", context: "", data_to_collect: "", actions: "" });
 
@@ -145,7 +144,6 @@ export default function FlagshipPage() {
   const targetReduction = target?.target_reduction || 0;
   const percentToGoal = targetReduction > 0 ? Math.min(Math.round((totalSequestration / targetReduction) * 100), 100) : 0;
 
-  // Chart Data
   const dateMap = new Map<string, { date: string, total: number }>();
   logs.forEach(log => {
     const dateStr = new Date(log.period_start).toLocaleDateString("en-GB", { month: "short", year: "numeric" });
@@ -161,7 +159,7 @@ export default function FlagshipPage() {
       setLogForm({ 
         raw_quantity: logToEdit.raw_quantity.toString(), 
         period_start: logToEdit.period_start.split("T")[0], 
-        period_end: logToEdit.period_start.split("T")[0] // Simplification
+        period_end: logToEdit.period_start.split("T")[0]
       });
     } else {
       setEditingLogId(null);
@@ -182,8 +180,7 @@ export default function FlagshipPage() {
 
     if (editingLogId) {
       const { error } = await supabase.from("consumption_logs").update({
-        period_start: logForm.period_start,
-        period_end: logForm.period_end || logForm.period_start,
+        period_start: logForm.period_start, period_end: logForm.period_end || logForm.period_start,
         raw_quantity: qty, calculated_co2e: calculatedCo2e
       }).eq("id", editingLogId);
       setSavingLog(false);
@@ -257,13 +254,9 @@ export default function FlagshipPage() {
     const actionsArray = customInitForm.actions.split("\n").filter(a => a.trim() !== "");
     
     const { data: newInit, error: initErr } = await supabase.from("initiatives").insert({
-      pillar_id: activePillarId, 
-      title: customInitForm.title, 
-      description: customInitForm.description, 
-      target_value: Number(customInitForm.target_value), 
-      context: customInitForm.context, 
-      data_to_collect: customInitForm.data_to_collect, 
-      status: "Active"
+      pillar_id: activePillarId, title: customInitForm.title, description: customInitForm.description, 
+      target_value: Number(customInitForm.target_value), context: customInitForm.context, 
+      data_to_collect: customInitForm.data_to_collect, status: "Active"
     }).select("id").single();
     
     if (newInit && !initErr) {
@@ -296,6 +289,12 @@ export default function FlagshipPage() {
   const toggleEsgTask = async (taskId: string, currentStatus: string) => {
     const newStatus = currentStatus === "Completed" ? "Pending" : "Completed";
     await supabase.from("esg_tasks").update({ status: newStatus }).eq("id", taskId);
+    fetchData();
+  };
+
+  // NEW: Manager Approves Initiative
+  const handleApproveInitiative = async (initiativeId: string) => {
+    await supabase.from("initiatives").update({ status: "Verified" }).eq("id", initiativeId);
     fetchData();
   };
 
@@ -505,6 +504,7 @@ export default function FlagshipPage() {
   const activeInitiative = initiatives.find(i => i.id === activeInitiativeId);
   const initiativeActions = actions.filter(a => a.initiative_id === activeInitiativeId);
   const pillarTasks = esgTasks.filter(t => t.pillar_id === activePillarId);
+  const isManager = false; // Placeholder: Assume you pull this from the auth session
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto pb-10">
@@ -578,8 +578,15 @@ export default function FlagshipPage() {
             <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-6 relative overflow-hidden">
                <div className="absolute top-0 right-0 p-4 opacity-5"><ClipboardCheck size={120}/></div>
                <button onClick={() => setActiveInitiativeId(null)} className="text-xs text-slate-400 hover:text-white flex items-center gap-1 mb-4"><ArrowLeft size={14}/> Back to {activePillar?.name}</button>
-               <h2 className="text-xl font-bold text-white mb-2">{activeInitiative.title}</h2>
-               <p className="text-sm text-slate-400 mb-6">{activeInitiative.description}</p>
+               <div className="flex justify-between items-start mb-2">
+                 <div>
+                    <h2 className="text-xl font-bold text-white">{activeInitiative.title}</h2>
+                    <p className="text-sm text-slate-400">{activeInitiative.description}</p>
+                 </div>
+                 {activeInitiative.status === "Verified" && (
+                    <span className="bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1"><ShieldCheck size={14}/> Verified by Manager</span>
+                 )}
+               </div>
                
                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
                  <div className="p-4 bg-blue-950/20 border border-blue-900/50 rounded-lg">
@@ -596,7 +603,7 @@ export default function FlagshipPage() {
                <div className="space-y-2 mb-6">
                  {initiativeActions.length === 0 && <p className="text-sm text-slate-500 italic">No actions generated.</p>}
                  {initiativeActions.map(action => (
-                   <div key={action.id} onClick={() => toggleAction(action.id, action.completed)} className={`p-3 rounded-lg border flex items-center gap-3 cursor-pointer transition-colors ${action.completed ? "bg-slate-950 border-slate-800 opacity-50" : "bg-slate-800 border-slate-700 hover:border-blue-500"}`}>
+                   <div key={action.id} onClick={() => activeInitiative.status !== "Verified" && toggleAction(action.id, action.completed)} className={`p-3 rounded-lg border flex items-center gap-3 transition-colors ${action.completed ? "bg-slate-950 border-slate-800 opacity-50" : "bg-slate-800 border-slate-700"} ${activeInitiative.status !== "Verified" ? "cursor-pointer hover:border-blue-500" : "cursor-default"}`}>
                      <div className={`w-5 h-5 rounded border flex items-center justify-center ${action.completed ? "bg-emerald-500 border-emerald-500" : "border-slate-500"}`}>
                         {action.completed && <CheckCircle2 size={14} className="text-white"/>}
                      </div>
@@ -605,19 +612,30 @@ export default function FlagshipPage() {
                  ))}
                </div>
 
-               <div className="p-4 bg-emerald-950/20 border border-emerald-900/50 rounded-lg flex justify-between items-center relative">
+               <div className="p-4 bg-emerald-950/20 border border-emerald-900/50 rounded-lg flex flex-col md:flex-row justify-between items-start md:items-center gap-4 relative">
                  <div className="flex-1">
                    <p className="text-xs text-emerald-400 font-bold uppercase tracking-wide">Evidence Proof</p>
                    {activeInitiative.evidence_url ? (
                      <div className="flex items-center gap-2 mt-1">
                        <a href={activeInitiative.evidence_url} target="_blank" rel="noreferrer" className="text-xs text-blue-400 hover:underline truncate max-w-xs flex items-center gap-1"><LinkIcon size={12}/> {activeInitiative.evidence_url}</a>
-                       <button onClick={async () => { await supabase.from("initiatives").update({ evidence_url: null }).eq("id", activeInitiative.id); fetchData(); }} className="text-red-400 hover:text-red-300 p-1"><Trash2 size={12}/></button>
+                       {activeInitiative.status !== "Verified" && isManager && (
+                         <button onClick={async () => { await supabase.from("initiatives").update({ evidence_url: null }).eq("id", activeInitiative.id); fetchData(); }} className="text-red-400 hover:text-red-300 p-1"><Trash2 size={12}/></button>
+                       )}
                      </div>
                    ) : (
                      <p className="text-xs text-emerald-200/60 mt-1">Attach vendor quotes or photos here.</p>
                    )}
                  </div>
-                 <button onClick={() => setInitEvidenceId(activeInitiative.id)} className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium rounded-lg flex items-center gap-2"><Upload size={14}/> {activeInitiative.evidence_url ? "Update Proof" : "Upload Proof"}</button>
+                 
+                 <div className="flex gap-2">
+                   {activeInitiative.status !== "Verified" && (
+                     <button onClick={() => setInitEvidenceId(activeInitiative.id)} className="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-white text-sm font-medium rounded-lg flex items-center gap-2"><Upload size={14}/> {activeInitiative.evidence_url ? "Update Proof" : "Upload Proof"}</button>
+                   )}
+                   
+                   {activeInitiative.evidence_url && activeInitiative.status !== "Verified" && isManager && (
+                     <button onClick={() => handleApproveInitiative(activeInitiative.id)} className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium rounded-lg flex items-center gap-2 shadow-lg"><ShieldCheck size={14}/> Manager Sign-off</button>
+                   )}
+                 </div>
                </div>
             </div>
           ) : (

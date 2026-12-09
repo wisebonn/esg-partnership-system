@@ -6,45 +6,15 @@ import { Printer, Loader2, CalendarDays, CheckCircle2, AlertTriangle, Download, 
 import { downloadCsv, tasksToCsv } from "@/app/utils/excel";
 
 type Task = {
-  id: string;
-  title: string;
-  status: string;
-  weight: number | null;
-  due_date: string | null;
-  assigned_to: string | null;
-  task_type: string | null;
-  description?: string | null;
-  period?: string | null;
-  project_id?: string | null;
-  phase?: string | null;
-  notes?: string | null;
-  doc_link?: string | null;
-  budgeted_cost?: number | null;
-  actual_cost?: number | null;
-  variance?: number | null;
-  recurring?: string | null;
-  zoho_link?: string | null;
+  id: string; title: string; status: string; weight: number | null; due_date: string | null;
+  assigned_to: string | null; task_type: string | null; description?: string | null; period?: string | null;
+  project_id?: string | null; phase?: string | null; notes?: string | null; doc_link?: string | null;
+  budgeted_cost?: number | null; actual_cost?: number | null; variance?: number | null;
+  recurring?: string | null; zoho_link?: string | null;
 };
-
-type Profile = {
-  id: string;
-  full_name: string | null;
-  role: string | null;
-};
-
-type Comment = {
-  id: string;
-  task_id: string;
-  content: string;
-  created_at: string;
-};
-
-type Meeting = {
-  id: string;
-  title: string;
-  date: string;
-  minutes_summary: string;
-};
+type Profile = { id: string; full_name: string | null; role: string | null; };
+type Comment = { id: string; task_id: string; content: string; created_at: string; };
+type Meeting = { id: string; title: string; date: string; minutes_summary: string; };
 
 export default function MondayReportPage() {
   const supabase = createClient();
@@ -56,7 +26,6 @@ export default function MondayReportPage() {
   const [weekRange, setWeekRange] = useState({ start: "", end: "", startIso: "", endIso: "", nextStartIso: "", nextEndIso: "" });
 
   useEffect(() => {
-    // 1. Calculate Dates (This Week and Next Week)
     const now = new Date();
     const day = now.getDay();
     const diffToMonday = now.getDate() - day + (day === 0 ? -6 : 1);
@@ -84,11 +53,9 @@ export default function MondayReportPage() {
       nextEndIso: nextEndObj.toISOString()
     });
 
-    // 2. Fetch Data
     async function fetchData() {
       setLoading(true);
       
-      // Fetch ALL incomplete tasks (we filter them by date later) + tasks due next week
       const { data: taskData } = await supabase
         .from("tasks")
         .select("*")
@@ -99,10 +66,8 @@ export default function MondayReportPage() {
 
       const { data: profData } = await supabase.from("profiles").select("id, full_name, role").order("full_name");
       
-      // Fetch task comments for updates
       const { data: commentData } = await supabase.from("task_comments").select("id, task_id, content, created_at").order("created_at", { ascending: false });
 
-      // Fetch the most recent Monday ESG meeting
       const { data: meetingData } = await supabase
         .from("meetings")
         .select("*")
@@ -122,7 +87,6 @@ export default function MondayReportPage() {
     fetchData();
   }, [supabase]);
 
-  // --- PROCESSING DATA INTO SECTIONS ---
   const processedData = useMemo(() => {
     if (!weekRange.startIso) return { overdue: [], thisWeek: [], nextWeek: [], blocked: 0 };
 
@@ -130,21 +94,20 @@ export default function MondayReportPage() {
     const thisWeek: Task[] = [];
     const nextWeek: Task[] = [];
 
-    tasks.forEach(t => {
-      if (!t.due_date) return; // Skip tasks without dates
+    // Filter out the dynamic backlog task so we can handle it manually
+    const filteredTasks = tasks.filter(t => !t.title.startsWith("URGENT: Verification Backlog"));
+
+    filteredTasks.forEach(t => {
+      if (!t.due_date) return;
       
       const dueDate = new Date(t.due_date).getTime();
       const start = new Date(weekRange.startIso).getTime();
       const end = new Date(weekRange.endIso).getTime();
       const nextStart = new Date(weekRange.nextStartIso).getTime();
 
-      if (dueDate < start) {
-        overdue.push(t);
-      } else if (dueDate >= start && dueDate <= end) {
-        thisWeek.push(t);
-      } else if (dueDate > end && dueDate <= new Date(weekRange.nextEndIso).getTime()) {
-        nextWeek.push(t);
-      }
+      if (dueDate < start) overdue.push(t);
+      else if (dueDate >= start && dueDate <= end) thisWeek.push(t);
+      else if (dueDate > end && dueDate <= new Date(weekRange.nextEndIso).getTime()) nextWeek.push(t);
     });
 
     return {
@@ -155,7 +118,6 @@ export default function MondayReportPage() {
     };
   }, [tasks, weekRange]);
 
-  // Grouping logic for rendering
   const groupByAssignee = (taskList: Task[]) => {
     const groups: Record<string, { profile: Profile | null; tasks: Task[] }> = {};
     profiles.forEach(p => groups[p.id] = { profile: p, tasks: [] });
@@ -170,11 +132,10 @@ export default function MondayReportPage() {
     return Object.values(groups).filter(g => g.tasks.length > 0);
   };
 
-  // Helpers
   const getLatestComment = (taskId: string) => {
     const taskComments = comments.filter(c => c.task_id === taskId);
     if (taskComments.length === 0) return null;
-    return taskComments[0].content; // Ordered by created_at desc
+    return taskComments[0].content;
   };
 
   const calculateDaysOverdue = (dueDateStr: string) => {
@@ -196,9 +157,11 @@ export default function MondayReportPage() {
 
   if (loading) return <div className="p-12 flex justify-center"><Loader2 className="animate-spin text-blue-500" /></div>;
 
+  // Find the dynamic backlog task if it exists
+  const backlogTask = tasks.find(t => t.title.startsWith("URGENT: Verification Backlog"));
+
   return (
     <div className="space-y-6 max-w-5xl mx-auto pb-10">
-      {/* Header (Non-printable) */}
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 print:hidden">
         <div>
           <h1 className="text-2xl font-bold text-white flex items-center gap-2">
@@ -218,10 +181,8 @@ export default function MondayReportPage() {
         </div>
       </div>
 
-      {/* Printable Area */}
       <div className="bg-white text-slate-900 p-8 rounded-2xl shadow-xl print:shadow-none print:p-0 print:bg-transparent">
         
-        {/* Report Header */}
         <div className="border-b-2 border-slate-900 pb-4 mb-6 flex justify-between items-end">
           <div>
             <h2 className="text-2xl font-black text-slate-900 uppercase tracking-tight">ESG & Partnerships Weekly Briefing</h2>
@@ -233,7 +194,6 @@ export default function MondayReportPage() {
           </div>
         </div>
 
-        {/* Executive Summary */}
         <div className="mb-8 p-5 bg-slate-100 rounded-lg border border-slate-200 print:bg-slate-50">
           <h3 className="font-bold text-slate-800 mb-2 text-lg">Executive Summary</h3>
           <p className="text-sm text-slate-700 leading-relaxed">
@@ -242,9 +202,13 @@ export default function MondayReportPage() {
             and <strong>{processedData.blocked} blocked tasks</strong> requiring management intervention.
             Looking ahead, <strong>{processedData.nextWeek.length} tasks</strong> are scheduled for next week.
           </p>
+          {backlogTask && (
+             <div className="mt-3 p-2 bg-amber-100 border border-amber-300 rounded text-sm text-amber-800 font-semibold flex items-center gap-2">
+               <AlertTriangle size={16} /> {backlogTask.title}
+             </div>
+          )}
         </div>
 
-        {/* Previous Meeting Minutes */}
         {lastMeeting && (
           <div className="mb-8 border-l-4 border-blue-600 pl-4">
             <h3 className="font-bold text-slate-800 mb-2 flex items-center gap-2">
@@ -256,7 +220,6 @@ export default function MondayReportPage() {
           </div>
         )}
 
-        {/* --- OVERDUE TASKS --- */}
         {processedData.overdue.length > 0 && (
           <div className="mb-8">
             <h3 className="font-bold text-red-600 uppercase tracking-wide border-b border-red-200 pb-1 mb-4 flex items-center gap-2">
@@ -290,7 +253,6 @@ export default function MondayReportPage() {
           </div>
         )}
 
-        {/* --- THIS WEEK'S TASKS --- */}
         <div className="mb-8">
           <h3 className="font-bold text-amber-600 uppercase tracking-wide border-b border-amber-200 pb-1 mb-4 flex items-center gap-2">
             <Clock size={18} /> In Progress: Due This Week
@@ -332,7 +294,6 @@ export default function MondayReportPage() {
           )}
         </div>
 
-        {/* --- NEXT WEEK'S TASKS --- */}
         <div className="mb-8">
           <h3 className="font-bold text-emerald-600 uppercase tracking-wide border-b border-emerald-200 pb-1 mb-4 flex items-center gap-2">
             <ArrowRight size={18} /> Expected Next Week
@@ -360,7 +321,6 @@ export default function MondayReportPage() {
           )}
         </div>
 
-        {/* Footer */}
         <div className="mt-12 pt-4 border-t border-slate-300 text-center text-xs text-slate-500">
           Generated on {new Date().toLocaleDateString("en-GB", { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })} by EPAS · Davis & Shirtliff
         </div>

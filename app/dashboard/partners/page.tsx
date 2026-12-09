@@ -15,18 +15,8 @@ type Partner = {
   pipeline_stage: string | null;
 };
 
-type Contact = {
-  id?: string;
-  partner_id?: string;
-  name: string;
-  role: string;
-  phone: string;
-  email: string;
-};
-
+type Contact = { id?: string; partner_id?: string; name: string; role: string; phone: string; email: string; };
 type LinkedProject = { id: string; name: string; status: string | null; approved_budget: number; partner_revenue: number; };
-
-// FIX 1: Changed date to allow null
 type TimelineEvent = { id: string; title: string; date: string | null; type: 'meeting' | 'call'; category?: string | null; };
 
 const formCls = "w-full bg-slate-950 border border-slate-800 rounded-lg py-2.5 px-4 text-white focus:outline-none focus:border-blue-500";
@@ -56,7 +46,6 @@ export default function PartnersPage() {
     name: "", category: "Corporate", cost_sharing_ratio: "50/50", partnership_terms: "", contract_value: "", zoho_link: "", pipeline_stage: "Prospecting"
   });
 
-  // Multi-contact state for the modal
   const [formContacts, setFormContacts] = useState<Contact[]>([{ name: "", role: "", phone: "", email: "" }]);
 
   const fetchData = async () => {
@@ -66,7 +55,6 @@ export default function PartnersPage() {
     if (partErr) setError(partErr.message);
     else setPartners(partData || []);
 
-    // Fetch all contacts
     const { data: contactData } = await supabase.from("partner_contacts").select("*");
     if (contactData) {
       const contactMap: Record<string, Contact[]> = {};
@@ -77,7 +65,6 @@ export default function PartnersPage() {
       setContacts(contactMap);
     }
 
-    // Fetch projects and their sites to calculate approved budget
     const { data: projData } = await supabase.from("projects").select("id, name, status, partner_id").not("partner_id", "is", null);
     const { data: siteData } = await supabase.from("project_sites").select("project_id, approved_quote, partner_revenue");
 
@@ -90,11 +77,8 @@ export default function PartnersPage() {
 
         if (!projMap[p.partner_id]) projMap[p.partner_id] = [];
         projMap[p.partner_id].push({ 
-          id: p.id, 
-          name: p.name, 
-          status: p.status, 
-          approved_budget: Number(approvedBudget),
-          partner_revenue: Number(partnerRev)
+          id: p.id, name: p.name, status: p.status, 
+          approved_budget: Number(approvedBudget), partner_revenue: Number(partnerRev)
         });
       });
       setProjects(projMap);
@@ -108,7 +92,6 @@ export default function PartnersPage() {
     const timelineMap: Record<string, TimelineEvent[]> = {};
     (meetRes.data || []).forEach((m: any) => {
       if (!timelineMap[m.partner_id]) timelineMap[m.partner_id] = [];
-      // FIX 2: Safely handle null category
       timelineMap[m.partner_id].push({ id: m.id, title: m.title, date: m.date, category: m.category ? String(m.category) : null, type: 'meeting' });
     });
     (callRes.data || []).forEach((c: any) => {
@@ -137,7 +120,6 @@ export default function PartnersPage() {
       contract_value: p.contract_value?.toString() || "", zoho_link: p.zoho_link || "", pipeline_stage: p.pipeline_stage || "Prospecting"
     });
     
-    // Load existing contacts into the form
     const existingContacts = contacts[p.id] || [];
     if (existingContacts.length > 0) {
       setFormContacts(existingContacts.map(c => ({ id: c.id, name: c.name, role: c.role || "", phone: c.phone || "", email: c.email || "" })));
@@ -182,20 +164,12 @@ export default function PartnersPage() {
       partnerId = data.id;
     }
 
-    // Handle Contacts Saving
     if (partnerId) {
-      // 1. Delete contacts that were removed
-      const existingContactIds = (contacts[partnerId] || []).map(c => c.id);
-      const currentContactIds = formContacts.map(c => c.id).filter(Boolean) as string[];
-      const idsToDelete = existingContactIds.filter(id => !currentContactIds.includes(id));
-      
-      if (idsToDelete.length > 0) {
-        await supabase.from("partner_contacts").delete().in("id", idsToDelete);
-      }
+      // CLEAN SLATE: Delete all existing contacts for this partner first
+      await supabase.from("partner_contacts").delete().eq("partner_id", partnerId);
 
-      // 2. Upsert the rest (PERMANENT TYPESCRIPT FIX HERE)
+      // Insert the new set
       const contactsToSave = formContacts.filter(c => c.name.trim() !== "").map(c => ({
-        id: c.id || undefined,
         partner_id: partnerId,
         name: c.name.trim(),
         role: c.role ? String(c.role).trim() : null,
@@ -204,7 +178,8 @@ export default function PartnersPage() {
       }));
 
       if (contactsToSave.length > 0) {
-        await supabase.from("partner_contacts").upsert(contactsToSave);
+        const { error: contactErr } = await supabase.from("partner_contacts").insert(contactsToSave);
+        if (contactErr) { setError("Partner saved, but contacts failed: " + contactErr.message); }
       }
     }
 
@@ -388,6 +363,7 @@ export default function PartnersPage() {
                   <h3 className="text-xs font-semibold text-slate-500 uppercase mb-2">Account Details</h3>
                   <div className="space-y-2 text-sm text-slate-300">
                     <p><span className="text-slate-500">Terms:</span> {selectedPartner.cost_sharing_ratio}</p>
+                    {selectedPartner.partnership_terms && <p className="text-xs text-slate-400 mt-2">{selectedPartner.partnership_terms}</p>}
                   </div>
                 </div>
                 <div>
@@ -445,7 +421,6 @@ export default function PartnersPage() {
                     <div className="space-y-4 relative before:absolute before:inset-0 before:ml-2 before:-translate-x-px before:h-full before:w-0.5 before:bg-slate-800">
                       {timeline[selectedPartner.id]
                         .sort((a, b) => {
-                          // FIX 3: Safe date sorting
                           if (!a.date) return 1;
                           if (!b.date) return -1;
                           return new Date(b.date).getTime() - new Date(a.date).getTime();

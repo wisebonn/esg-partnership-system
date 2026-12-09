@@ -11,7 +11,7 @@ import { stringifyNotes } from "@/app/utils/budget";
 import { useSearchParams, useRouter } from "next/navigation";
 import {
   Target, Plus, X, Loader2, Filter, Trash2, Sparkles, CheckCircle2, AlertTriangle,
-  Upload, MessageSquare, Users, Pencil, Bell, Clock,
+  Upload, MessageSquare, Users, Pencil, Bell, Clock, Calendar,
   List, Calendar as CalendarIcon, LayoutGrid, ChevronLeft, ChevronRight, AlertCircle, Wand2, Link as LinkIcon, ChevronDown, Lock, Unlock, Repeat, FolderKanban, ShieldAlert
 } from "lucide-react";
 
@@ -21,7 +21,8 @@ type Task = {
   weight: number | null; period: string | null; due_date: string | null; status: string;
   dependency: string | null; created_at: string; start_date: string | null; recurrence_rule: string | null;
   notes: string | null; task_type?: string; phase?: string | null;
-  project_id?: string | null; project_name?: string | null;
+  project_id?: string | null; project_name?: string | null; meeting_title?: string | null;
+  linked_key_id?: string | null; linked_goal_id?: string | null; linked_kpi_id?: string | null;
 };
 type TaskHelper = { task_id: string; profile_id: string };
 type TaskComment = { id: string; task_id: string; content: string };
@@ -164,7 +165,8 @@ function PlanContent() {
   const [saving, setSaving] = useState(false);
   const [form, setForm] = useState({ 
     title: "", assigned_to: "", weight: "2", period: "Q1", due_date: PERIOD_DEFAULT_DATES["Q1"], is_recurring: false, recurrence_rule: "weekly",
-    task_type: "plan", project_id: "", dependency: "", new_project_name: ""
+    task_type: "plan", project_id: "", new_project_name: "",
+    linked_key_id: "", linked_goal_id: "", linked_kpi_id: ""
   });
   
   const [editTask, setEditTask] = useState<Task | null>(null);
@@ -263,24 +265,21 @@ function PlanContent() {
     return name + " (wt " + w + ")";
   };
 
-  const getDependencyDisplay = (dep: string | null) => {
-    if (!dep) return null;
-    if (dep.startsWith("KPI:")) {
-      const id = dep.replace("KPI:", "");
-      const kpi = tasks.find(t => t.id === id);
-      return kpi ? "Target: " + kpi.title : "Target: Unknown";
+  const getDependencyDisplay = (task: Task) => {
+    const deps = [];
+    if (task.linked_key_id) {
+      const k = tasks.find(t => t.id === task.linked_key_id);
+      if (k) deps.push("Key: " + k.title);
     }
-    if (dep.startsWith("GOAL:")) {
-      const id = dep.replace("GOAL:", "");
-      const goal = tasks.find(t => t.id === id);
-      return goal ? "Goal: " + goal.title : "Goal: Unknown";
+    if (task.linked_goal_id) {
+      const g = tasks.find(t => t.id === task.linked_goal_id);
+      if (g) deps.push("Goal: " + g.title);
     }
-    if (dep.startsWith("KEY:")) {
-      const id = dep.replace("KEY:", "");
-      const key = tasks.find(t => t.id === id);
-      return key ? "Key Number: " + key.title : "Key Number: Unknown";
+    if (task.linked_kpi_id) {
+      const k = tasks.find(t => t.id === task.linked_kpi_id);
+      if (k) deps.push("KPI: " + k.title);
     }
-    return dep;
+    return deps.length > 0 ? deps.join(" • ") : null;
   };
 
   const handleParse = () => {
@@ -352,7 +351,7 @@ function PlanContent() {
       const { data: insertedGoals, error: goalErr } = await supabase.from("tasks").insert(parsedGoals.map(g => {
         const keyTitle = goalKeyLinks[g.title];
         const keyId = keyIdMap[keyTitle];
-        return { title: g.title.trim(), task_type: "goal", status: "To Do", weight: g.weight || 2, dependency: keyId ? "KEY:" + keyId : null };
+        return { title: g.title.trim(), task_type: "goal", status: "To Do", weight: g.weight || 2, linked_key_id: keyId || null };
       })).select("id, title");
       if (goalErr) setError("Warning: Goals could not be saved (" + goalErr.message + ").");
       else if (insertedGoals) for (const g of insertedGoals) goalIdMap[g.title] = g.id;
@@ -362,7 +361,7 @@ function PlanContent() {
     if (parsedKpis.length > 0) {
       const { data: insertedKpis, error: kpiErr } = await supabase.from("tasks").insert(parsedKpis.map(k => {
         const goalId = k.goal_title ? goalIdMap[k.goal_title] : null;
-        return { title: k.title.trim(), task_type: "kpi", status: "To Do", dependency: goalId ? "GOAL:" + goalId : null };
+        return { title: k.title.trim(), task_type: "kpi", status: "To Do", linked_goal_id: goalId || null };
       })).select("id, title");
       if (kpiErr) setError("Warning: Performance Targets could not be saved (" + kpiErr.message + ").");
       else if (insertedKpis) for (const k of insertedKpis) kpiIdMap[k.title] = k.id;
@@ -373,7 +372,7 @@ function PlanContent() {
     if (fresh.length > 0) {
       const { error: insErr } = await supabase.from("tasks").insert(fresh.map((r) => {
         const kpiId = kpiIdMap[r.dependency];
-        return { title: r.title.trim(), task_type: "plan", description: r.notes.trim() || null, assigned_to: r.assignee_id || null, dependency: kpiId ? "KPI:" + kpiId : null, weight: r.weight, period: r.period, due_date: r.due_date || null, status: "To Do" };
+        return { title: r.title.trim(), task_type: "plan", description: r.notes.trim() || null, assigned_to: r.assignee_id || null, linked_kpi_id: kpiId || null, weight: r.weight, period: r.period, due_date: r.due_date || null, status: "To Do" };
       }));
       if (insErr) { setError(insErr.message); setImporting(false); return; }
     }
@@ -393,29 +392,29 @@ function PlanContent() {
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault(); 
-    // REDIRECT LOGIC: If Project Task, just push to the project card and don't save here.
+    e.preventDefault(); setSaving(true); setError(null);
+    
     if (form.task_type === "project") {
       if (form.project_id === "NEW" && form.new_project_name.trim()) {
         const { data: newProj, error: projErr } = await supabase.from("projects").insert({ name: form.new_project_name.trim(), status: "Planning" }).select("id").single();
-        if (projErr) { setError("Failed to create project: " + projErr.message); return; }
-        setIsModalOpen(false);
-        router.push(`/dashboard/projects/${newProj.id}`);
+        if (projErr) { setError("Failed to create project: " + projErr.message); setSaving(false); return; }
+        setIsModalOpen(false); router.push(`/dashboard/projects/${newProj.id}`);
       } else if (form.project_id && form.project_id !== "NEW") {
-        setIsModalOpen(false);
-        router.push(`/dashboard/projects/${form.project_id}`);
+        setIsModalOpen(false); router.push(`/dashboard/projects/${form.project_id}`);
       } else {
         setError("Please select a project first.");
       }
+      setSaving(false);
       return;
     }
 
-    setSaving(true); setError(null);
     const assignee = form.assigned_to || me?.id || null;
     const { error: insErr } = await supabase.from("tasks").insert({ 
       title: form.title.trim(), 
       task_type: form.task_type, 
-      dependency: form.dependency || null,
+      linked_key_id: form.linked_key_id || null,
+      linked_goal_id: form.linked_goal_id || null,
+      linked_kpi_id: form.linked_kpi_id || null,
       assigned_to: assignee, 
       weight: parseInt(form.weight, 10), 
       period: form.period, 
@@ -430,7 +429,7 @@ function PlanContent() {
       setSaving(false); 
       return; 
     }
-    setForm({ title: "", assigned_to: "", weight: "2", period: "Q1", due_date: PERIOD_DEFAULT_DATES["Q1"], is_recurring: false, recurrence_rule: "weekly", task_type: "plan", project_id: "", dependency: "", new_project_name: "" });
+    setForm({ title: "", assigned_to: "", weight: "2", period: "Q1", due_date: PERIOD_DEFAULT_DATES["Q1"], is_recurring: false, recurrence_rule: "weekly", task_type: "plan", project_id: "", new_project_name: "", linked_key_id: "", linked_goal_id: "", linked_kpi_id: "" });
     setIsModalOpen(false); setSaving(false); fetchAll();
   };
 
@@ -643,11 +642,17 @@ function PlanContent() {
     result = result.filter(t => ["plan", "project", "ad_hoc"].includes(t.task_type || ""));
     
     if (!canManage && view === "list" && filters.assignee === "all") {
-      result = result.filter(t => t.assigned_to === me?.id);
+      result = result.filter(t => 
+        t.assigned_to === me?.id || 
+        helpers.some(h => h.task_id === t.id && h.profile_id === me?.id)
+      );
     }
 
     if (view === "calendar" && calendarMode === "personal") {
-      result = result.filter(t => t.assigned_to === me?.id);
+      result = result.filter(t => 
+        t.assigned_to === me?.id || 
+        helpers.some(h => h.task_id === t.id && h.profile_id === me?.id)
+      );
     }
     
     return result.filter((t) => {
@@ -678,7 +683,7 @@ function PlanContent() {
       if (a.due_date && b.due_date) return new Date(a.due_date).getTime() - new Date(b.due_date).getTime();
       return 0;
     });
-  }, [tasks, filters, taskTypeFilter, view, calendarMode, me, canManage, comments]);
+  }, [tasks, filters, taskTypeFilter, view, calendarMode, me, canManage, comments, helpers]);
 
   const groupedTasks = useMemo(() => {
     if (taskTypeFilter !== "project" && taskTypeFilter !== "all") return { "All Tasks": filtered };
@@ -905,13 +910,13 @@ function PlanContent() {
                   const taskHelpers = helpers.filter(h => h.task_id === t.id); const taskComments = comments.filter(c => c.task_id === t.id);
                   const hasHelpRequest = taskComments.some(c => c.content.startsWith("[HELP REQUESTED]"));
                   const latestReassign = taskComments.find(c => c.content.startsWith("[REASSIGNED]") || c.content.startsWith("[HELP ASSIGNED]"));
-                  const depDisplay = getDependencyDisplay(t.dependency);
+                  const depDisplay = getDependencyDisplay(t);
                   const isLocked = t.notes?.includes("[LOCKED]");
                   
                   const latestReject = taskComments.find(c => c.content.startsWith("[REJECTED]"));
                   const latestReassignmentRequest = taskComments.find(c => c.content.startsWith("[REASSIGNMENT REQUEST]"));
                   
-                  const canEditThisTask = canManage || t.assigned_to === me?.id;
+                  const canEditThisTask = canManage || t.assigned_to === me?.id || taskHelpers.some(h => h.profile_id === me?.id);
 
                   return (
                     <div key={t.id} className={
@@ -963,6 +968,7 @@ function PlanContent() {
 
                         <h3 className="font-medium text-white text-lg">{t.title}</h3>
                         {t.description && <p className="text-sm text-slate-400 mt-1">{t.description}</p>}
+                        {t.meeting_title && <p className="text-xs text-purple-400 mt-2 font-medium">🤝 From Meeting: {t.meeting_title}</p>}
                         {depDisplay && <p className="text-xs text-blue-400 mt-2 font-medium">🔗 {depDisplay}</p>}
                         
                         <div className="mt-4 flex flex-wrap items-center gap-2">
@@ -1083,13 +1089,14 @@ function PlanContent() {
                   {dayTasks.map(t => {
                     const assignee = profiles.find(p => p.id === t.assigned_to);
                     const teamColor = calendarMode === "team" ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/30" : "bg-blue-500/20 text-blue-300 border-blue-500/30";
+                    const isMine = t.assigned_to === me?.id || helpers.some(h => h.task_id === t.id && h.profile_id === me?.id);
                     return (
                       <div 
                         key={t.id} 
-                        draggable={canManage || t.assigned_to === me?.id} 
+                        draggable={canManage || isMine} 
                         onDragStart={(e) => onDragStart(e, t.id)}
                         onClick={() => openTaskModal(t)} 
-                        className={"text-[10px] px-1.5 py-1 rounded truncate border transition-colors " + (canManage || t.assigned_to === me?.id ? "cursor-move hover:opacity-80" : "opacity-60 cursor-default") + " " + teamColor} 
+                        className={"text-[10px] px-1.5 py-1 rounded truncate border transition-colors " + (canManage || isMine ? "cursor-move hover:opacity-80" : "opacity-60 cursor-default") + " " + teamColor} 
                         title={t.title}
                       >
                         {t.recurrence_rule && <span className="mr-1 inline-block">🔄</span>}
@@ -1155,14 +1162,46 @@ function PlanContent() {
                 </div>
               </div>
 
+              <div>
+                <label className="block text-sm font-medium text-slate-300 mb-1">Title *</label>
+                <input required value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} className={formCls} />
+              </div>
+
               {/* DYNAMIC FIELDS */}
-              {form.task_type === "project" ? (
-                <div className="p-4 bg-slate-950 border border-slate-800 rounded-lg space-y-4">
-                  <p className="text-sm text-slate-300">Select a project to open its workspace and add tasks there.</p>
+              {form.task_type === "plan" && (
+                <div className="p-3 bg-slate-950 border border-slate-800 rounded-lg space-y-3">
+                  <p className="text-xs text-slate-500 uppercase tracking-wider font-semibold">Plan Linkages (Optional)</p>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Tie to Key Number</label>
+                    <select value={form.linked_key_id} onChange={(e) => setForm({ ...form, linked_key_id: e.target.value })} className={inputCls}>
+                      <option value="">None</option>
+                      {tasks.filter(t => t.task_type === "key_number").map(t => <option key={t.id} value={t.id}>{t.title}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Tie to Goal</label>
+                    <select value={form.linked_goal_id} onChange={(e) => setForm({ ...form, linked_goal_id: e.target.value })} className={inputCls}>
+                      <option value="">None</option>
+                      {tasks.filter(t => t.task_type === "goal").map(t => <option key={t.id} value={t.id}>{t.title}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">Tie to KPI</label>
+                    <select value={form.linked_kpi_id} onChange={(e) => setForm({ ...form, linked_kpi_id: e.target.value })} className={inputCls}>
+                      <option value="">None</option>
+                      {tasks.filter(t => t.task_type === "kpi").map(t => <option key={t.id} value={t.id}>{t.title}</option>)}
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              {form.task_type === "project" && (
+                <div className="p-3 bg-slate-950 border border-slate-800 rounded-lg space-y-3">
+                  <p className="text-xs text-slate-500 uppercase tracking-wider font-semibold">Project Linkage</p>
                   <div>
                     <label className="block text-xs text-slate-400 mb-1">Tie to Project</label>
-                    <select value={form.project_id} onChange={(e) => setForm({ ...form, project_id: e.target.value })} className={formCls}>
-                      <option value="">-- Select Project --</option>
+                    <select value={form.project_id} onChange={(e) => setForm({ ...form, project_id: e.target.value })} className={inputCls}>
+                      <option value="">None</option>
                       {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
                       <option value="NEW">+ Create New Project</option>
                     </select>
@@ -1170,97 +1209,60 @@ function PlanContent() {
                   {form.project_id === "NEW" && (
                     <div>
                       <label className="block text-xs text-slate-400 mb-1">New Project Name</label>
-                      <input value={form.new_project_name} onChange={(e) => setForm({ ...form, new_project_name: e.target.value })} className={formCls} placeholder="Enter name..." />
+                      <input value={form.new_project_name} onChange={(e) => setForm({ ...form, new_project_name: e.target.value })} className={inputCls} placeholder="Enter name..." />
                     </div>
                   )}
-                  <button type="submit" className="w-full py-2.5 bg-blue-600 text-white rounded-lg font-medium mt-2">
-                    Go to Project Workspace
-                  </button>
                 </div>
-              ) : (
-                <>
-                  <div>
-                    <label className="block text-sm font-medium text-slate-300 mb-1">Title *</label>
-                    <input required value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} className={formCls} />
-                  </div>
-
-                  {form.task_type === "plan" && (
-                    <div className="p-3 bg-slate-950 border border-slate-800 rounded-lg space-y-3">
-                      <p className="text-xs text-slate-500 uppercase tracking-wider font-semibold">Plan Linkages</p>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Tie to Key Number</label>
-                        <select value={form.dependency} onChange={(e) => setForm({ ...form, dependency: e.target.value })} className={inputCls}>
-                          <option value="">None</option>
-                          {tasks.filter(t => t.task_type === "key_number").map(t => <option key={t.id} value={"KEY:" + t.id}>{t.title}</option>)}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Tie to Goal</label>
-                        <select value={form.dependency} onChange={(e) => setForm({ ...form, dependency: e.target.value })} className={inputCls}>
-                          <option value="">None</option>
-                          {tasks.filter(t => t.task_type === "goal").map(t => <option key={t.id} value={"GOAL:" + t.id}>{t.title}</option>)}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-xs text-slate-400 mb-1">Tie to KPI</label>
-                        <select value={form.dependency} onChange={(e) => setForm({ ...form, dependency: e.target.value })} className={inputCls}>
-                          <option value="">None</option>
-                          {tasks.filter(t => t.task_type === "kpi").map(t => <option key={t.id} value={"KPI:" + t.id}>{t.title}</option>)}
-                        </select>
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-sm font-medium text-slate-300 mb-1">Period</label>
-                      <select value={form.period} onChange={(e) => { const newPeriod = e.target.value; setForm({ ...form, period: newPeriod, due_date: PERIOD_DEFAULT_DATES[newPeriod] ?? "" }); }} className={formCls}>{PERIODS.map((p) => <option key={p} value={p}>{p}</option>)}</select>
-                    </div>
-                    <div>
-                      <label className="block text-sm font-medium text-slate-300 mb-1">Weight</label>
-                      <select value={form.weight} onChange={(e) => setForm({ ...form, weight: e.target.value })} className={formCls}><option value="1">1</option><option value="2">2</option><option value="3">3</option></select>
-                    </div>
-                  </div>
-                  
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-sm font-medium text-slate-300 mb-1">Assign To</label>
-                      <select value={form.assigned_to} onChange={(e) => setForm({ ...form, assigned_to: e.target.value })} className={formCls}>
-                        <option value="">Me</option>
-                        {profiles.map((p) => <option key={p.id} value={p.id}>{memberLabel(p)}</option>)}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-sm font-medium text-slate-300 mb-1">Due Date</label>
-                      <input type="datetime-local" value={form.due_date} onChange={(e) => setForm({ ...form, due_date: e.target.value })} className={formCls} />
-                    </div>
-                  </div>
-
-                  <div className="pt-2 border-t border-slate-800">
-                    <label className="flex items-center gap-2 cursor-pointer text-sm text-slate-300 font-medium">
-                      <input type="checkbox" checked={form.is_recurring} onChange={(e) => setForm({ ...form, is_recurring: e.target.checked })} className="rounded border-slate-700 bg-slate-950 text-blue-500 focus:ring-blue-500" />
-                      <Repeat size={16} className="text-blue-400" /> Recurring Task
-                    </label>
-                    
-                    {form.is_recurring && (
-                      <div className="mt-3 pl-6 animate-in fade-in slide-in-from-top-1">
-                        <label className="block text-xs text-slate-400 mb-1">Frequency</label>
-                        <select value={form.recurrence_rule} onChange={(e) => setForm({ ...form, recurrence_rule: e.target.value })} className={formCls}>
-                          <option value="daily">Every day</option>
-                          <option value="weekly">Per week</option>
-                          <option value="monthly">Per month</option>
-                          <option value="quarterly">Per quarter</option>
-                        </select>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="flex gap-3 pt-4">
-                    <button type="button" onClick={() => setIsModalOpen(false)} className="flex-1 py-2.5 bg-slate-800 text-white rounded-lg font-medium">Cancel</button>
-                    <button type="submit" disabled={saving} className="flex-1 py-2.5 bg-blue-600 text-white rounded-lg font-medium disabled:opacity-50">{saving ? <Loader2 className="animate-spin" size={18} /> : "Save Task"}</button>
-                  </div>
-                </>
               )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-sm font-medium text-slate-300 mb-1">Period</label>
+                  <select value={form.period} onChange={(e) => { const newPeriod = e.target.value; setForm({ ...form, period: newPeriod, due_date: PERIOD_DEFAULT_DATES[newPeriod] ?? "" }); }} className={formCls}>{PERIODS.map((p) => <option key={p} value={p}>{p}</option>)}</select>
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-300 mb-1">Weight</label>
+                  <select value={form.weight} onChange={(e) => setForm({ ...form, weight: e.target.value })} className={formCls}><option value="1">1</option><option value="2">2</option><option value="3">3</option></select>
+                </div>
+              </div>
+              
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-sm font-medium text-slate-300 mb-1">Assign To</label>
+                  <select value={form.assigned_to} onChange={(e) => setForm({ ...form, assigned_to: e.target.value })} className={formCls}>
+                    <option value="">Me</option>
+                    {profiles.map((p) => <option key={p.id} value={p.id}>{memberLabel(p)}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-300 mb-1">Due Date</label>
+                  <input type="datetime-local" value={form.due_date} onChange={(e) => setForm({ ...form, due_date: e.target.value })} className={formCls} />
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-slate-800">
+                <label className="flex items-center gap-2 cursor-pointer text-sm text-slate-300 font-medium">
+                  <input type="checkbox" checked={form.is_recurring} onChange={(e) => setForm({ ...form, is_recurring: e.target.checked })} className="rounded border-slate-700 bg-slate-950 text-blue-500 focus:ring-blue-500" />
+                  <Repeat size={16} className="text-blue-400" /> Recurring Task
+                </label>
+                
+                {form.is_recurring && (
+                  <div className="mt-3 pl-6 animate-in fade-in slide-in-from-top-1">
+                    <label className="block text-xs text-slate-400 mb-1">Frequency</label>
+                    <select value={form.recurrence_rule} onChange={(e) => setForm({ ...form, recurrence_rule: e.target.value })} className={formCls}>
+                      <option value="daily">Every day</option>
+                      <option value="weekly">Per week</option>
+                      <option value="monthly">Per month</option>
+                      <option value="quarterly">Per quarter</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex gap-3 pt-4">
+                <button type="button" onClick={() => setIsModalOpen(false)} className="flex-1 py-2.5 bg-slate-800 text-white rounded-lg font-medium">Cancel</button>
+                <button type="submit" disabled={saving} className="flex-1 py-2.5 bg-blue-600 text-white rounded-lg font-medium disabled:opacity-50">{saving ? <Loader2 className="animate-spin" size={18} /> : "Save Task"}</button>
+              </div>
             </form>
           </div>
         </div>
