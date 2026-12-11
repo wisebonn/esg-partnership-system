@@ -171,16 +171,60 @@ export function periodPredicate(
   return (t) => t.period === period;
 }
 
+/**
+ * A task is awaiting verification when it was submitted ("Pending Evidence")
+ * and no evidence on it has been verified by a manager yet.
+ * This is the same rule the Audit page uses for its "Pending" flag, so the
+ * Dashboard and Audit always show the same number.
+ */
+export function isPendingVerification(
+  task: Pick<TaskLite, "status">,
+  hasVerifiedEvidence: boolean
+): boolean {
+  return task.status === "Pending Evidence" && !hasVerifiedEvidence;
+}
+
 export function pendingVerificationCount(
   tasks: TaskLite[],
-  evidenceByTaskId: Record<string, EvidenceLite[]>
+  evidenceByTaskId: Record<string, EvidenceLite[]>,
+  filter?: (task: TaskLite) => boolean
 ): number {
   let n = 0;
   for (const t of tasks) {
-    if (t.status !== "Pending Evidence") continue;
+    if (filter && !filter(t)) continue;
     const evidence = evidenceByTaskId[t.id] ?? [];
-    const anyUnverified = evidence.some((e) => e.verified_by_manager !== true);
-    if (anyUnverified) n += 1;
+    const hasVerified = evidence.some((e) => e.verified_by_manager === true);
+    if (isPendingVerification(t, hasVerified)) n += 1;
   }
   return n;
+}
+
+// ---------------------------------------------------------------------------
+// Project status, derived live from the project's tasks
+// ---------------------------------------------------------------------------
+
+export type ProjectStatus = "Planning" | "Execution" | "Completed";
+
+// A task counts as "started" once work has begun on it. "Blocked" is deliberately not
+// included: the Task Center also uses it for reassignment requests on tasks nobody has started.
+const STARTED_STATUSES = new Set(["In Progress", "Pending Evidence", "Verified"]);
+
+/**
+ * Planning  : no task has been started
+ * Execution : at least one task has been started, but not all are complete
+ * Completed : every task is Verified
+ * A project with no tasks has nothing to derive from, so it keeps the status saved on it.
+ */
+export function deriveProjectStatus(
+  projectTasks: Pick<TaskLite, "status">[],
+  storedStatus?: string | null
+): ProjectStatus {
+  if (projectTasks.length === 0) {
+    if (storedStatus === "Completed") return "Completed";
+    if (storedStatus === "Execution") return "Execution";
+    return "Planning";
+  }
+  if (projectTasks.every((t) => t.status === "Verified")) return "Completed";
+  if (projectTasks.some((t) => STARTED_STATUSES.has(t.status ?? "To Do"))) return "Execution";
+  return "Planning";
 }

@@ -8,6 +8,7 @@ import {
 import { createClient } from "@/app/utils/supabase";
 import { SCORE_PERIODS, VERIFICATION_OVERFLOW_THRESHOLD, type ScorePeriod } from "@/app/utils/constants";
 import { isGreenwashing, isOverdue, pendingVerificationCount, periodPredicate, weightedScore, type EvidenceLite, type TaskLite } from "@/app/utils/score";
+import { isExecutable } from "@/app/utils/taskTypes";
 import { downloadCsv, tasksToCsv } from "@/app/utils/excel";
 
 type Profile = { id: string; full_name: string | null; role: string | null; can_approve: boolean | null; };
@@ -65,7 +66,8 @@ export default function AuditPage() {
         if (profRes.error) throw profRes.error;
 
         if (!cancelled) {
-          setTasks((tasksRes.data ?? []) as AuditTask[]);
+          // Key Numbers, Goals and KPIs are the structural plan, not auditable work: keep only plan/project/ad_hoc
+          setTasks(((tasksRes.data ?? []) as AuditTask[]).filter(isExecutable));
           setEvidence((evRes.data ?? []) as EvidenceLite[]);
           setProfiles((profRes.data ?? []) as Profile[]);
           setMe((profRes.data ?? []).find((p: any) => p.id === uid) ?? null);
@@ -96,7 +98,9 @@ export default function AuditPage() {
       const hasVerified = ev.some((e) => e.verified_by_manager === true);
       
       let flag: Row["flag"] = "ok";
-      if (t.status === "Verified" && hasVerified) flag = "verified";
+      // Verified with manager-verified evidence, or Verified and manually overridden by a manager
+      // (the department score already counts overridden tasks as verified, so Audit must too).
+      if (t.status === "Verified" && (hasVerified || t.greenwash_overridden === true)) flag = "verified";
       else if (isGreenwashing(t, hasVerified) && !t.greenwash_overridden) flag = "greenwash";
       else if (t.status === "Pending Evidence" && !hasVerified) flag = "pending";
       else if (isOverdue(t)) flag = "overdue";
@@ -132,7 +136,7 @@ export default function AuditPage() {
     const { data: evRefetch } = await supabase.from("evidence").select("id,task_id,verified_by_manager");
     const { data: tRefetch } = await supabase.from("tasks").select("id,title,description,status,weight,period,due_date,assigned_to,project_id,task_type,greenwash_overridden");
     setEvidence((evRefetch ?? []) as EvidenceLite[]);
-    setTasks((tRefetch ?? []) as AuditTask[]);
+    setTasks(((tRefetch ?? []) as AuditTask[]).filter(isExecutable));
   }
 
   const handleOpenTask = async (task: Row) => {

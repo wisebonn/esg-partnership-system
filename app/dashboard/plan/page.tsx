@@ -8,6 +8,7 @@ import { PERIODS, TASK_STATUSES, STATUS_COLORS, type TaskPeriod } from "@/app/ut
 import { buildPlanPrompt, parseAiJson, matchMemberId, type AiKpi, type AiGoal } from "@/app/utils/aiImport";
 import { calculateSmartDistribution, type NeedsTimelineItem, type DistributeTask } from "@/app/utils/autoDistribute";
 import { stringifyNotes } from "@/app/utils/budget";
+import { makeDependency, parseDependency, pickDependency } from "@/app/utils/taskTypes";
 import { useSearchParams, useRouter } from "next/navigation";
 import {
   Target, Plus, X, Loader2, Filter, Trash2, Sparkles, CheckCircle2, AlertTriangle,
@@ -205,11 +206,19 @@ function PlanContent() {
     const projRes = await supabase.from("projects").select("id, name").order("name");
     if (!projRes.error) setProjects(projRes.data as Project[] ?? []);
 
-    const taskRes = await supabase.from("tasks").select(`*, project:projects(name)`).order("created_at", { ascending: false });
-    if (!taskRes.error) {
-      const mappedTasks = (taskRes.data as any[]).map(t => ({
+    // Plain select, no embedded join. `tasks` and `projects` have several foreign keys between them
+    // (tasks.project_id plus projects.linked_key_id / linked_goal_id / linked_kpi_id), so an embedded
+    // `project:projects(name)` is ambiguous and the whole query fails. Project names are mapped below.
+    const taskRes = await supabase.from("tasks").select("*").order("created_at", { ascending: false });
+    if (taskRes.error) {
+      setError("Could not load tasks: " + taskRes.error.message);
+    } else {
+      const projectNames = new Map<string, string>(
+        ((projRes.data as Project[] | null) ?? []).map((p) => [p.id, p.name])
+      );
+      const mappedTasks = ((taskRes.data as any[]) ?? []).map((t) => ({
         ...t,
-        project_name: t.project?.name
+        project_name: t.project_id ? projectNames.get(t.project_id) ?? null : null,
       }));
       setTasks(mappedTasks as Task[]);
     }
@@ -265,21 +274,21 @@ function PlanContent() {
     return name + " (wt " + w + ")";
   };
 
+  // Links live in tasks.dependency ("KEY:<id>" / "GOAL:<id>" / "KPI:<id>"), the same system KpiTracker uses.
+  // Walks up the chain so a task under a KPI also shows its Goal and Key Number.
   const getDependencyDisplay = (task: Task) => {
-    const deps = [];
-    if (task.linked_key_id) {
-      const k = tasks.find(t => t.id === task.linked_key_id);
-      if (k) deps.push("Key: " + k.title);
+    const labels = { KEY: "Key", GOAL: "Goal", KPI: "KPI" } as const;
+    const parts: string[] = [];
+    let dep = parseDependency(task.dependency);
+    let guard = 0;
+    while (dep && guard++ < 4) {
+      const current = dep;
+      const parent = tasks.find((t) => t.id === current.id);
+      if (!parent) break;
+      parts.unshift(labels[current.kind] + ": " + parent.title);
+      dep = parseDependency(parent.dependency);
     }
-    if (task.linked_goal_id) {
-      const g = tasks.find(t => t.id === task.linked_goal_id);
-      if (g) deps.push("Goal: " + g.title);
-    }
-    if (task.linked_kpi_id) {
-      const k = tasks.find(t => t.id === task.linked_kpi_id);
-      if (k) deps.push("KPI: " + k.title);
-    }
-    return deps.length > 0 ? deps.join(" • ") : null;
+    return parts.length > 0 ? parts.join(" • ") : null;
   };
 
   const handleParse = () => {
@@ -351,7 +360,7 @@ function PlanContent() {
       const { data: insertedGoals, error: goalErr } = await supabase.from("tasks").insert(parsedGoals.map(g => {
         const keyTitle = goalKeyLinks[g.title];
         const keyId = keyIdMap[keyTitle];
-        return { title: g.title.trim(), task_type: "goal", status: "To Do", weight: g.weight || 2, linked_key_id: keyId || null };
+        return { title: g.title.trim(), task_type: "goal", status: "To Do", weight: g.weight || 2, dependency: keyId ? makeDependency("KEY", keyId) : null };
       })).select("id, title");
       if (goalErr) setError("Warning: Goals could not be saved (" + goalErr.message + ").");
       else if (insertedGoals) for (const g of insertedGoals) goalIdMap[g.title] = g.id;
@@ -361,7 +370,7 @@ function PlanContent() {
     if (parsedKpis.length > 0) {
       const { data: insertedKpis, error: kpiErr } = await supabase.from("tasks").insert(parsedKpis.map(k => {
         const goalId = k.goal_title ? goalIdMap[k.goal_title] : null;
-        return { title: k.title.trim(), task_type: "kpi", status: "To Do", linked_goal_id: goalId || null };
+        return { title: k.title.trim(), task_type: "kpi", status: "To Do", dependency: goalId ? makeDependency("GOAL", goalId) : null };
       })).select("id, title");
       if (kpiErr) setError("Warning: Performance Targets could not be saved (" + kpiErr.message + ").");
       else if (insertedKpis) for (const k of insertedKpis) kpiIdMap[k.title] = k.id;
@@ -372,7 +381,7 @@ function PlanContent() {
     if (fresh.length > 0) {
       const { error: insErr } = await supabase.from("tasks").insert(fresh.map((r) => {
         const kpiId = kpiIdMap[r.dependency];
-        return { title: r.title.trim(), task_type: "plan", description: r.notes.trim() || null, assigned_to: r.assignee_id || null, linked_kpi_id: kpiId || null, weight: r.weight, period: r.period, due_date: r.due_date || null, status: "To Do" };
+        return { title: r.title.trim(), task_type: "plan", description: r.notes.trim() || null, assigned_to: r.assignee_id || null, dependency: kpiId ? makeDependency("KPI", kpiId) : null, weight: r.weight, period: r.period, due_date: r.due_date || null, status: "To Do" };
       }));
       if (insErr) { setError(insErr.message); setImporting(false); return; }
     }
@@ -412,9 +421,8 @@ function PlanContent() {
     const { error: insErr } = await supabase.from("tasks").insert({ 
       title: form.title.trim(), 
       task_type: form.task_type, 
-      linked_key_id: form.linked_key_id || null,
-      linked_goal_id: form.linked_goal_id || null,
-      linked_kpi_id: form.linked_kpi_id || null,
+      // One parent only: the most specific link chosen (KPI > Goal > Key Number)
+      dependency: pickDependency({ key: form.linked_key_id, goal: form.linked_goal_id, kpi: form.linked_kpi_id }),
       assigned_to: assignee, 
       weight: parseInt(form.weight, 10), 
       period: form.period, 

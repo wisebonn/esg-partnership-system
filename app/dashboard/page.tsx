@@ -3,27 +3,28 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { 
-  Activity, ArrowUpRight, CheckCircle2, Clock, Loader2, ShieldAlert, TrendingUp, Users, Leaf, Target, Edit2, Save, X
+  Activity, ArrowUpRight, CheckCircle2, Clock, Loader2, ShieldAlert, TrendingUp, Users, Leaf
 } from "lucide-react";
 import { createClient } from "@/app/utils/supabase";
 import { SCORE_PERIODS, type ScorePeriod } from "@/app/utils/constants";
 import {
-  isDueSoon, isGreenwashing, isOverdue, pendingVerificationCount,
+  deriveProjectStatus, isDueSoon, isGreenwashing, isOverdue, pendingVerificationCount,
   periodPredicate, weightedScore, individualScore,
   type EvidenceLite, type ScoreResult, type TaskLite,
 } from "@/app/utils/score";
+import { isExecutable } from "@/app/utils/taskTypes";
 import { useRealtimeSync } from "@/app/utils/useRealtime";
 import { DonutChart, BarChart } from "@/app/components/Charts";
 import KpiTracker from "@/app/components/KpiTracker";
 
 type Profile = { id: string; full_name: string | null; role: string | null; can_approve: boolean | null; };
 type Snapshot = { id: string; period: string; scope: string; scope_id: string | null; score: number; captured_at: string; };
-type Project = { id: string; status: string | null; linked_key_id: string | null; };
+type Project = { id: string; status: string | null; };
 type Partner = { id: string; category: string | null; };
+type EsgReminder = { id: string; title: string; due_date: string | null; status: string | null; };
 
-type KeyNumber = {
-  id: string; title: string; budget_2026: number; budget_2027: number; current_value: number;
-};
+const pad2 = (n: number) => String(n).padStart(2, "0");
+const dateStr = (d: Date) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 
 export default function DashboardPage() {
   const supabase = createClient();
@@ -36,34 +37,33 @@ export default function DashboardPage() {
   const [snapshots, setSnapshots] = useState<Snapshot[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [partners, setPartners] = useState<Partner[]>([]);
-  const [keyNumbers, setKeyNumbers] = useState<KeyNumber[]>([]);
-  const [projectSites, setProjectSites] = useState<{project_id: string, partner_revenue: number}[]>([]);
-  
+  const [esgReminders, setEsgReminders] = useState<EsgReminder[]>([]);
+  // "Today" is read once on the client inside fetchData (not during render) to keep the page prerender-safe
+  const [dayWindow, setDayWindow] = useState({ today: "", limit: "" });
   const [period, setPeriod] = useState<ScorePeriod>("YTD");
   const [meId, setMeId] = useState<string | null>(null);
 
   // Carbon Teaser State
   const [carbonData, setCarbonData] = useState({ net: 0, percent: 0 });
 
-  // Edit Key Number State
-  const [editingKey, setEditingKey] = useState<string | null>(null);
-  const [editForm, setEditForm] = useState({ b2026: 0, b2027: 0, current: 0 });
-
   const fetchData = useCallback(async () => {
     setError(null);
+    const t = new Date();
+    setDayWindow({
+      today: dateStr(t),
+      limit: dateStr(new Date(t.getFullYear(), t.getMonth(), t.getDate() + 7)),
+    });
     try {
       const { data: auth } = await supabase.auth.getUser();
       setMeId(auth?.user?.id ?? null);
 
-      const [tasksRes, evRes, profRes, snapRes, projRes, partRes, keyRes, siteRes] = await Promise.all([
+      const [tasksRes, evRes, profRes, snapRes, projRes, partRes] = await Promise.all([
         supabase.from("tasks").select("id,title,status,weight,period,due_date,assigned_to,project_id,task_type,greenwash_overridden"),
         supabase.from("evidence").select("id,task_id,verified_by_manager"),
         supabase.from("profiles").select("id,full_name,role,can_approve"),
         supabase.from("score_snapshots").select("id,period,scope,scope_id,score,captured_at").eq("scope", "department").order("captured_at", { ascending: true }),
-        supabase.from("projects").select("id, status, linked_key_id"),
+        supabase.from("projects").select("id, status"),
         supabase.from("partners").select("id, category"),
-        supabase.from("tasks").select("id, title, budget_2026, budget_2027, current_value").eq("task_type", "key_number"),
-        supabase.from("project_sites").select("project_id, partner_revenue")
       ]);
 
       if (tasksRes.error) throw tasksRes.error;
@@ -72,17 +72,19 @@ export default function DashboardPage() {
       if (snapRes.error) throw snapRes.error;
       if (projRes.error) throw projRes.error;
       if (partRes.error) throw partRes.error;
-      if (keyRes.error) throw keyRes.error;
-      if (siteRes.error) throw siteRes.error;
 
-      setTasks((tasksRes.data ?? []) as TaskLite[]);
+      // Same rule as the Audit page: only real work (plan / project / ad_hoc) is counted here,
+      // never the structural Key Number / Goal / KPI rows.
+      setTasks(((tasksRes.data ?? []) as TaskLite[]).filter(isExecutable));
       setEvidence((evRes.data ?? []) as EvidenceLite[]);
       setProfiles((profRes.data ?? []) as Profile[]);
       setSnapshots((snapRes.data ?? []) as Snapshot[]);
       setProjects((projRes.data ?? []) as Project[]);
       setPartners((partRes.data ?? []) as Partner[]);
-      setKeyNumbers((keyRes.data ?? []) as KeyNumber[]);
-      setProjectSites((siteRes.data ?? []) as any[]);
+
+      // ESG reminders (flagship) feed the Overdue / Due in 7 days cards
+      const { data: esgData } = await supabase.from("esg_tasks").select("id,title,due_date,status");
+      setEsgReminders((esgData ?? []) as EsgReminder[]);
 
       // Fetch Carbon Data for Teaser
       const { data: logs } = await supabase.from("consumption_logs").select("calculated_co2e, pillar_id");
@@ -170,7 +172,44 @@ export default function DashboardPage() {
 
   const overdueTasks = useMemo(() => tasks.filter((t) => predicate(t) && isOverdue(t)), [tasks, predicate]);
   const dueSoonTasks = useMemo(() => tasks.filter((t) => predicate(t) && isDueSoon(t)), [tasks, predicate]);
-  const pendingCount = useMemo(() => pendingVerificationCount(tasks, evidenceByTaskId), [tasks, evidenceByTaskId]);
+
+  // Awaiting verification: the same rule and the same period filter as the Audit page's "Pending" count
+  const pendingCount = useMemo(() => pendingVerificationCount(tasks, evidenceByTaskId, predicate), [tasks, evidenceByTaskId, predicate]);
+
+  // Project status is derived live from each project's tasks:
+  //   no task started -> Planning, any task started -> Execution, every task Verified -> Completed
+  const projectStatusCounts = useMemo(() => {
+    const byProject: Record<string, TaskLite[]> = {};
+    for (const t of tasks) {
+      if (!t.project_id) continue;
+      if (!byProject[t.project_id]) byProject[t.project_id] = [];
+      byProject[t.project_id].push(t);
+    }
+    const counts = { Completed: 0, Execution: 0, Planning: 0 };
+    for (const p of projects) {
+      counts[deriveProjectStatus(byProject[p.id] ?? [], p.status)] += 1;
+    }
+    return counts;
+  }, [projects, tasks]);
+
+  // ESG reminders merged into the same two cards (open reminders only)
+  const overdueItems = useMemo(() => {
+    const esg = dayWindow.today
+      ? esgReminders
+          .filter((r) => r.status !== "Completed" && r.due_date && r.due_date.slice(0, 10) < dayWindow.today)
+          .map((r) => ({ id: `esg-${r.id}`, title: `ESG · ${r.title}` }))
+      : [];
+    return [...overdueTasks.map((t) => ({ id: t.id, title: t.title })), ...esg];
+  }, [overdueTasks, esgReminders, dayWindow]);
+
+  const dueSoonItems = useMemo(() => {
+    const esg = dayWindow.today
+      ? esgReminders
+          .filter((r) => r.status !== "Completed" && r.due_date && r.due_date.slice(0, 10) >= dayWindow.today && r.due_date.slice(0, 10) <= dayWindow.limit)
+          .map((r) => ({ id: `esg-${r.id}`, title: `ESG · ${r.title}` }))
+      : [];
+    return [...dueSoonTasks.map((t) => ({ id: t.id, title: t.title })), ...esg];
+  }, [dueSoonTasks, esgReminders, dayWindow]);
 
   const me = useMemo(() => profiles.find((p) => p.id === meId) ?? null, [profiles, meId]);
   const canVerify = !!me && (me.role === "manager" || me.can_approve === true);
@@ -184,32 +223,6 @@ export default function DashboardPage() {
     });
     return filtered.slice(-8);
   }, [snapshots, period]);
-
-  // Key Number Logic
-  const handleEditKey = (k: KeyNumber) => {
-    setEditingKey(k.id);
-    setEditForm({ b2026: k.budget_2026 || 0, b2027: k.budget_2027 || 0, current: k.current_value || 0 });
-  };
-
-  const handleSaveKey = async (id: string) => {
-    await supabase.from("tasks").update({
-      budget_2026: editForm.b2026,
-      budget_2027: editForm.b2027,
-      current_value: editForm.current
-    }).eq("id", id);
-    setEditingKey(null);
-    fetchData();
-  };
-
-  const getKeyCurrentValue = (key: KeyNumber) => {
-    if (key.title.toLowerCase().includes("revenue generated from partnerships")) {
-      const linkedProjects = projects.filter(p => p.linked_key_id === key.id);
-      const linkedProjectIds = linkedProjects.map(p => p.id);
-      const total = projectSites.filter(s => linkedProjectIds.includes(s.project_id)).reduce((sum, s) => sum + (Number(s.partner_revenue) || 0), 0);
-      return total;
-    }
-    return key.current_value || 0;
-  };
 
   if (loading) {
     return <div className="flex min-h-[60vh] items-center justify-center"><Loader2 className="h-8 w-8 animate-spin text-blue-500" /></div>;
@@ -298,16 +311,16 @@ export default function DashboardPage() {
         <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 backdrop-blur-sm flex flex-col justify-between">
           <div>
             <div className="flex items-center gap-2 text-slate-400"><Clock className="h-4 w-4" /><span className="text-xs uppercase tracking-wide">Overdue</span></div>
-            <div className="mt-2 text-5xl font-bold text-red-400">{overdueTasks.length}</div>
+            <div className="mt-2 text-5xl font-bold text-red-400">{overdueItems.length}</div>
           </div>
-          <ul className="mt-4 space-y-1">{overdueTasks.slice(0, 4).map((t) => <li key={t.id} className="truncate text-xs text-slate-300">• {t.title}</li>)}{overdueTasks.length === 0 && <li className="text-xs text-slate-500">Nothing overdue</li>}</ul>
+          <ul className="mt-4 space-y-1">{overdueItems.slice(0, 4).map((t) => <li key={t.id} className="truncate text-xs text-slate-300">• {t.title}</li>)}{overdueItems.length === 0 && <li className="text-xs text-slate-500">Nothing overdue</li>}</ul>
         </div>
         <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 backdrop-blur-sm flex flex-col justify-between">
           <div>
             <div className="flex items-center gap-2 text-slate-400"><Clock className="h-4 w-4" /><span className="text-xs uppercase tracking-wide">Due in 7 days</span></div>
-            <div className="mt-2 text-5xl font-bold text-amber-400">{dueSoonTasks.length}</div>
+            <div className="mt-2 text-5xl font-bold text-amber-400">{dueSoonItems.length}</div>
           </div>
-          <ul className="mt-4 space-y-1">{dueSoonTasks.slice(0, 4).map((t) => <li key={t.id} className="truncate text-xs text-slate-300">• {t.title}</li>)}{dueSoonTasks.length === 0 && <li className="text-xs text-slate-500">Clear ahead.</li>}</ul>
+          <ul className="mt-4 space-y-1">{dueSoonItems.slice(0, 4).map((t) => <li key={t.id} className="truncate text-xs text-slate-300">• {t.title}</li>)}{dueSoonItems.length === 0 && <li className="text-xs text-slate-500">Clear ahead.</li>}</ul>
         </div>
         <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 backdrop-blur-sm flex flex-col justify-between">
           <div>
@@ -325,9 +338,9 @@ export default function DashboardPage() {
         <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 backdrop-blur-sm">
           <h3 className="text-sm font-semibold text-white mb-4 uppercase tracking-wide">Project Status Distribution</h3>
           <DonutChart data={[
-            { label: "Completed", value: projects.filter(p => p.status === "Completed").length, color: "#10b981" },
-            { label: "Execution", value: projects.filter(p => p.status === "Execution").length, color: "#3b82f6" },
-            { label: "Planning", value: projects.filter(p => p.status === "Planning" || p.status === "Inception").length, color: "#f59e0b" },
+            { label: "Completed", value: projectStatusCounts.Completed, color: "#10b981" },
+            { label: "Execution", value: projectStatusCounts.Execution, color: "#3b82f6" },
+            { label: "Planning", value: projectStatusCounts.Planning, color: "#f59e0b" },
           ]} />
         </div>
         <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 backdrop-blur-sm">
@@ -340,69 +353,6 @@ export default function DashboardPage() {
             { label: "Multilateral", value: partners.filter(p => p.category === "Humanitarian / Multilateral").length },
             { label: "Supplier", value: partners.filter(p => p.category === "Supplier").length },
           ]} />
-        </div>
-      </div>
-
-      {/* KEY NUMBERS SECTION */}
-      <div className="space-y-4">
-        <div className="flex items-center justify-between">
-           <div className="flex items-center gap-2"><Target className="h-5 w-5 text-blue-500" /><h2 className="text-sm font-semibold uppercase tracking-wide text-slate-300">Key Numbers (Strategic Targets)</h2></div>
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {keyNumbers.map(k => {
-            const current = getKeyCurrentValue(k);
-            const isRevenue = k.title.toLowerCase().includes("revenue generated from partnerships");
-            const progress = k.budget_2027 > 0 ? Math.min(Math.round((current / k.budget_2027) * 100), 100) : 0;
-            
-            return (
-              <div key={k.id} className="bg-slate-900/80 border border-slate-800 rounded-xl p-5 hover:border-blue-500/30 transition-colors">
-                <div className="flex justify-between items-start mb-4">
-                  <div className="flex items-center gap-3">
-                    <div className="p-2 bg-blue-500/10 rounded-lg"><Target className="text-blue-500" size={20}/></div>
-                    <h3 className="text-white font-semibold text-sm">{k.title}</h3>
-                  </div>
-                  {editingKey === k.id ? (
-                    <div className="flex gap-2">
-                       <button onClick={() => setEditingKey(null)} className="text-slate-400 hover:text-white"><X size={16}/></button>
-                       <button onClick={() => handleSaveKey(k.id)} className="text-emerald-400 hover:text-emerald-300"><Save size={16}/></button>
-                    </div>
-                  ) : (
-                    <button onClick={() => handleEditKey(k)} className="text-slate-500 hover:text-white"><Edit2 size={16}/></button>
-                  )}
-                </div>
-                
-                <div className="flex justify-between text-xs text-slate-400 mb-2">
-                  <span>Current</span>
-                  <span>2026 BUD (MKES)</span>
-                  <span>2027 BUD (MKES)</span>
-                </div>
-                <div className="flex justify-between items-center mb-3">
-                  {editingKey === k.id && !isRevenue ? (
-                    <input type="number" value={editForm.current} onChange={e => setEditForm({...editForm, current: Number(e.target.value)})} className="w-20 bg-slate-950 border border-slate-800 text-white px-2 py-1 rounded text-sm" />
-                  ) : (
-                    <span className="text-lg font-bold text-white">{current.toLocaleString()}</span>
-                  )}
-                  
-                  {editingKey === k.id ? (
-                    <input type="number" value={editForm.b2026} onChange={e => setEditForm({...editForm, b2026: Number(e.target.value)})} className="w-20 bg-slate-950 border border-slate-800 text-white px-2 py-1 rounded text-sm" />
-                  ) : (
-                    <span className="text-sm font-semibold text-slate-300">{k.budget_2026?.toLocaleString() || 0}</span>
-                  )}
-
-                  {editingKey === k.id ? (
-                    <input type="number" value={editForm.b2027} onChange={e => setEditForm({...editForm, b2027: Number(e.target.value)})} className="w-20 bg-slate-950 border border-slate-800 text-white px-2 py-1 rounded text-sm" />
-                  ) : (
-                    <span className="text-sm font-semibold text-amber-400">{k.budget_2027?.toLocaleString() || 0}</span>
-                  )}
-                </div>
-
-                <div className="w-full bg-slate-950 h-2 rounded-full overflow-hidden border border-slate-800">
-                  <div className="bg-blue-500 h-full rounded-full" style={{ width: `${progress}%` }} />
-                </div>
-                <div className="mt-1 text-right text-[10px] text-slate-500">{progress}% to 2027 Target</div>
-              </div>
-            );
-          })}
         </div>
       </div>
 

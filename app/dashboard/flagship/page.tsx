@@ -3,9 +3,8 @@
 import { useEffect, useState, useMemo } from "react";
 import { createClient } from "@/app/utils/supabase";
 import { 
-  Leaf, Flame, Zap, Droplets, FileText, Plane, TreePine, ArrowRight, 
-  Plus, CheckCircle2, AlertTriangle, ExternalLink, Loader2, ArrowLeft, 
-  Target, Upload, ShieldCheck, X, ClipboardCheck, Save, TrendingDown, ListChecks, Settings, Activity, Trash2, Link as LinkIcon, FileDown, PlusCircle, Pencil
+  Leaf, Flame, ExternalLink, CheckCircle2, AlertTriangle, Plus, Loader2, ArrowLeft, 
+  Target, Upload, ShieldCheck, X, ClipboardCheck, ListChecks, Settings, Activity, Trash2, Link as LinkIcon, FileDown, PlusCircle, Pencil, TreePine, Repeat
 } from "lucide-react";
 
 // --- TYPES ---
@@ -17,17 +16,21 @@ type ConsumptionLog = {
   id: string; pillar_id: string; raw_quantity: number; calculated_co2e: number; verification_status: string; period_start: string;
 };
 type Initiative = {
-  id: string; pillar_id: string; title: string; description: string; target_value: number; status: string; context: string; evidence_url?: string; data_to_collect?: string;
+  id: string; pillar_id: string; title: string; description: string; target_value: number; status: string; context: string; evidence_url?: string | null; data_to_collect?: string;
 };
 type InitiativeAction = {
   id: string; initiative_id: string; title: string; completed: boolean;
 };
 type EsgTask = {
-  id: string; title: string; description: string; due_date: string; status: string; pillar_id: string | null;
+  id: string; title: string; description: string; due_date: string | null; status: string; pillar_id: string | null;
+  recurrence?: string | null; last_completed_at?: string | null;
 };
 type TargetSetting = {
   id: string; target_name: string; target_reduction: number; target_year: number;
 };
+type LogEvidence = { id: string; log_id: string; file_url: string };
+type ActionEvidence = { id: string; action_id: string; file_url: string };
+type Me = { role: string | null; can_approve: boolean | null; can_override: boolean | null };
 
 // --- PROVEN INITIATIVES WITH DATA GUIDANCE ---
 const PROVEN_INITIATIVES: Record<string, { title: string, desc: string, target: number, context: string, data: string, actions: string[] }[]> = {
@@ -63,6 +66,25 @@ const PROVEN_INITIATIVES: Record<string, { title: string, desc: string, target: 
   ]
 };
 
+// --- DATE HELPERS (reminders) ---
+const pad2 = (n: number) => String(n).padStart(2, "0");
+const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; };
+const addMonthsStr = (dateStr: string, months: number) => {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const first = new Date(y, m - 1 + months, 1);
+  const lastDay = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate();
+  return `${first.getFullYear()}-${pad2(first.getMonth() + 1)}-${pad2(Math.min(d, lastDay))}`;
+};
+const RECURRENCE_MONTHS: Record<string, number> = { monthly: 1, quarterly: 3, yearly: 12 };
+// Next due date strictly after today, stepping from the current due date
+const nextDueDate = (due: string | null, rec: string) => {
+  let next = due || todayStr();
+  do { next = addMonthsStr(next, RECURRENCE_MONTHS[rec]); } while (next <= todayStr());
+  return next;
+};
+const daysUntil = (dateStr: string, today: string) =>
+  Math.round((new Date(dateStr + "T00:00:00").getTime() - new Date(today + "T00:00:00").getTime()) / 86400000);
+
 export default function FlagshipPage() {
   const supabase = createClient();
   const [loading, setLoading] = useState(true);
@@ -72,6 +94,11 @@ export default function FlagshipPage() {
   const [actions, setActions] = useState<InitiativeAction[]>([]);
   const [esgTasks, setEsgTasks] = useState<EsgTask[]>([]);
   const [target, setTarget] = useState<TargetSetting | null>(null);
+
+  // Permissions + evidence
+  const [me, setMe] = useState<Me | null>(null);
+  const [logEvidence, setLogEvidence] = useState<LogEvidence[]>([]);
+  const [actionEvidence, setActionEvidence] = useState<ActionEvidence[]>([]);
   
   // Navigation
   const [activePillarId, setActivePillarId] = useState<string | null>(null);
@@ -91,14 +118,36 @@ export default function FlagshipPage() {
   const [initEvidenceUrl, setInitEvidenceUrl] = useState("");
   const [savingInitEvidence, setSavingInitEvidence] = useState(false);
 
+  const [proofActionId, setProofActionId] = useState<string | null>(null);
+  const [proofUrl, setProofUrl] = useState("");
+  const [savingProof, setSavingProof] = useState(false);
+
   const [isTargetModalOpen, setIsTargetModalOpen] = useState(false);
   const [targetForm, setTargetForm] = useState({ target_name: "", target_reduction: 0, target_year: 2030 });
 
   const [isCustomInitModalOpen, setIsCustomInitModalOpen] = useState(false);
   const [customInitForm, setCustomInitForm] = useState({ title: "", description: "", target_value: "", context: "", data_to_collect: "", actions: "" });
 
+  // "Today" is set on the client inside fetchData (never during render) so the route can prerender safely
+  const [today, setToday] = useState("");
+
+  const [isReminderModalOpen, setIsReminderModalOpen] = useState(false);
+  const [savingReminder, setSavingReminder] = useState(false);
+  const [reminderForm, setReminderForm] = useState({ title: "", description: "", due_date: "", recurrence: "none" });
+
+  // Permissions
+  // canOverride = the person who can unverify (Lydia, via profiles.can_override)
+  const canOverride = me?.can_override === true;
+  const isManager = canOverride || me?.role === "manager" || me?.can_approve === true;
+
   const fetchData = async () => {
-    setLoading(true);
+    setToday(todayStr());
+    const { data: auth } = await supabase.auth.getUser();
+    if (auth?.user) {
+      const { data: prof } = await supabase.from("profiles").select("role,can_approve,can_override").eq("id", auth.user.id).maybeSingle();
+      setMe((prof as Me) ?? null);
+    }
+
     const { data: pillarData } = await supabase.from("pillars").select("*").order("name");
     if (pillarData) setPillars(pillarData);
     
@@ -110,6 +159,12 @@ export default function FlagshipPage() {
 
     const { data: actionData } = await supabase.from("initiative_actions").select("*");
     if (actionData) setActions(actionData);
+
+    const { data: evFiles } = await supabase.from("evidence_files").select("id,log_id,file_url");
+    if (evFiles) setLogEvidence(evFiles as LogEvidence[]);
+
+    const { data: actEv } = await supabase.from("initiative_action_evidence").select("id,action_id,file_url").order("created_at", { ascending: true });
+    if (actEv) setActionEvidence(actEv as ActionEvidence[]);
 
     const { data: taskData } = await supabase.from("esg_tasks").select("*").order("due_date", { ascending: true });
     if (taskData) setEsgTasks(taskData);
@@ -152,6 +207,12 @@ export default function FlagshipPage() {
   });
   const chartData = Array.from(dateMap.values());
 
+  // --- REMINDER / TRACKING HELPERS ---
+  const hasLogThisMonth = (pillarId: string) =>
+    !!today && logs.some(l => l.pillar_id === pillarId && l.period_start.slice(0, 7) === today.slice(0, 7));
+  const overdueCountFor = (pillarId: string) =>
+    esgTasks.filter(t => t.pillar_id === pillarId && t.status !== "Completed" && t.due_date && !!today && t.due_date.slice(0, 10) < today).length;
+
   // --- ACTIONS ---
   const openLogModal = (logToEdit?: ConsumptionLog) => {
     if (logToEdit) {
@@ -171,9 +232,9 @@ export default function FlagshipPage() {
   const handleSaveLog = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activePillarId || !logForm.raw_quantity) return;
-    setSavingLog(true);
     const pillar = pillars.find(p => p.id === activePillarId);
     if (!pillar) return;
+    setSavingLog(true);
 
     const qty = parseFloat(logForm.raw_quantity);
     const calculatedCo2e = qty * pillar.emission_factor;
@@ -215,6 +276,17 @@ export default function FlagshipPage() {
     setEvidenceLogId(null); setEvidenceUrl(""); fetchData();
   };
 
+  // Only the override person (Lydia) can unverify a log: removes its evidence and re-opens it
+  const handleUnverifyLog = async (id: string) => {
+    if (!canOverride) return;
+    if (!confirm("Unverify this log? Its evidence link will be removed so you can edit it or upload new evidence.")) return;
+    const { error: delErr } = await supabase.from("evidence_files").delete().eq("log_id", id);
+    if (delErr) { alert("Failed to remove evidence: " + delErr.message); return; }
+    const { error } = await supabase.from("consumption_logs").update({ verification_status: "Pending" }).eq("id", id);
+    if (error) { alert("Failed to unverify: " + error.message); return; }
+    fetchData();
+  };
+
   const handleUploadInitEvidence = async (e: React.FormEvent) => {
     e.preventDefault(); if (!initEvidenceId || !initEvidenceUrl.trim()) return;
     setSavingInitEvidence(true);
@@ -222,6 +294,24 @@ export default function FlagshipPage() {
     setSavingInitEvidence(false);
     if (!error) { setInitEvidenceId(null); setInitEvidenceUrl(""); fetchData(); }
     else alert("Failed to save: " + error.message);
+  };
+
+  // Proof per action step (many allowed per step)
+  const handleAddProof = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!proofActionId || !proofUrl.trim()) return;
+    setSavingProof(true);
+    const { error } = await supabase.from("initiative_action_evidence").insert({ action_id: proofActionId, file_url: proofUrl.trim() });
+    setSavingProof(false);
+    if (error) { alert("Failed to save proof: " + error.message); return; }
+    setProofActionId(null); setProofUrl(""); fetchData();
+  };
+
+  const handleDeleteProof = async (id: string) => {
+    if (!confirm("Remove this proof? You can upload a new one afterwards.")) return;
+    const { error } = await supabase.from("initiative_action_evidence").delete().eq("id", id);
+    if (error) { alert("Failed to remove proof: " + error.message); return; }
+    fetchData();
   };
 
   const handleSaveTarget = async (e: React.FormEvent) => {
@@ -275,6 +365,8 @@ export default function FlagshipPage() {
 
   const deleteInitiative = async (id: string) => {
     if (!confirm("Are you sure you want to delete this initiative and all its actions?")) return;
+    const actionIds = actions.filter(a => a.initiative_id === id).map(a => a.id);
+    if (actionIds.length > 0) await supabase.from("initiative_action_evidence").delete().in("action_id", actionIds);
     await supabase.from("initiative_actions").delete().eq("initiative_id", id);
     await supabase.from("initiatives").delete().eq("id", id);
     setActiveInitiativeId(null);
@@ -286,15 +378,58 @@ export default function FlagshipPage() {
     fetchData();
   };
 
-  const toggleEsgTask = async (taskId: string, currentStatus: string) => {
-    const newStatus = currentStatus === "Completed" ? "Pending" : "Completed";
-    await supabase.from("esg_tasks").update({ status: newStatus }).eq("id", taskId);
+  // Completing a recurring reminder rolls it forward to its next due date instead of closing it
+  const toggleEsgTask = async (task: EsgTask) => {
+    const rec = task.recurrence && task.recurrence !== "none" ? task.recurrence : null;
+    let patch: Record<string, unknown>;
+    if (task.status === "Completed") {
+      patch = { status: "Pending" };
+    } else if (rec) {
+      patch = { due_date: nextDueDate(task.due_date ? task.due_date.slice(0, 10) : null, rec), status: "Pending", last_completed_at: new Date().toISOString() };
+    } else {
+      patch = { status: "Completed", last_completed_at: new Date().toISOString() };
+    }
+    const { error } = await supabase.from("esg_tasks").update(patch).eq("id", task.id);
+    if (error) { alert("Failed to update reminder: " + error.message); return; }
     fetchData();
   };
 
-  // NEW: Manager Approves Initiative
+  const handleSaveReminder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activePillarId || !reminderForm.title.trim()) return;
+    setSavingReminder(true);
+    const { error } = await supabase.from("esg_tasks").insert({
+      title: reminderForm.title.trim(),
+      description: reminderForm.description.trim() || null,
+      due_date: reminderForm.due_date || null,
+      recurrence: reminderForm.recurrence,
+      pillar_id: activePillarId,
+      status: "Pending",
+    });
+    setSavingReminder(false);
+    if (error) { alert("Failed to save reminder: " + error.message); return; }
+    setIsReminderModalOpen(false);
+    setReminderForm({ title: "", description: "", due_date: "", recurrence: "none" });
+    fetchData();
+  };
+
+  const handleDeleteReminder = async (id: string) => {
+    if (!confirm("Delete this reminder?")) return;
+    await supabase.from("esg_tasks").delete().eq("id", id);
+    fetchData();
+  };
+
+  // Manager approves initiative
   const handleApproveInitiative = async (initiativeId: string) => {
     await supabase.from("initiatives").update({ status: "Verified" }).eq("id", initiativeId);
+    fetchData();
+  };
+
+  // Only the override person (Lydia) can undo a sign-off
+  const handleUnverifyInitiative = async (initiativeId: string) => {
+    if (!canOverride) return;
+    if (!confirm("Remove the manager sign-off on this initiative? It will be unlocked for changes.")) return;
+    await supabase.from("initiatives").update({ status: "Active" }).eq("id", initiativeId);
     fetchData();
   };
 
@@ -421,7 +556,7 @@ export default function FlagshipPage() {
               <div className="h-48 w-full flex items-end justify-between gap-2 relative border-b border-l border-slate-700 pb-2 pl-2">
                  {chartData.map((d, i) => {
                    const maxTotal = Math.max(...chartData.map(c => c.total));
-                   const height = (d.total / maxTotal) * 100;
+                   const height = maxTotal > 0 ? (d.total / maxTotal) * 100 : 0;
                    return (
                      <div key={i} className="flex flex-col items-center gap-2 group relative w-full h-full justify-end">
                        <div className="absolute -top-8 bg-slate-800 text-white text-[10px] px-2 py-1 rounded opacity-0 group-hover:opacity-100 transition-opacity z-10 whitespace-nowrap">{d.total.toLocaleString()} tCO₂e</div>
@@ -463,6 +598,10 @@ export default function FlagshipPage() {
             <div key={p.id} onClick={() => setActivePillarId(p.id)} className="group relative h-64 rounded-2xl overflow-hidden cursor-pointer border border-slate-800 hover:border-emerald-500/50 transition-all shadow-lg">
               <img src={p.hero_image_url} alt={p.name} className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-700" />
               <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-900/60 to-transparent"></div>
+              <div className="absolute top-3 right-3 z-10 flex flex-col items-end gap-1">
+                {overdueCountFor(p.id) > 0 && <span className="text-[10px] font-bold text-red-300 bg-red-950/80 border border-red-500/40 px-2 py-0.5 rounded-full backdrop-blur-md">{overdueCountFor(p.id)} reminder{overdueCountFor(p.id) > 1 ? "s" : ""} overdue</span>}
+                {!hasLogThisMonth(p.id) && <span className="text-[10px] font-bold text-amber-300 bg-amber-950/80 border border-amber-500/40 px-2 py-0.5 rounded-full backdrop-blur-md">No log this month</span>}
+              </div>
               <div className="absolute inset-0 p-5 flex flex-col justify-end">
                 <span className="text-[10px] font-bold uppercase tracking-wider text-slate-300 bg-slate-800/80 px-2 py-1 rounded w-fit mb-2 backdrop-blur-md border border-slate-700">{p.scope}</span>
                 <h3 className="text-xl font-bold text-white">{p.name}</h3>
@@ -504,7 +643,12 @@ export default function FlagshipPage() {
   const activeInitiative = initiatives.find(i => i.id === activeInitiativeId);
   const initiativeActions = actions.filter(a => a.initiative_id === activeInitiativeId);
   const pillarTasks = esgTasks.filter(t => t.pillar_id === activePillarId);
-  const isManager = false; // Placeholder: Assume you pull this from the auth session
+  const sortedTasks = [...pillarTasks].sort((a, b) => {
+    if ((a.status === "Completed") !== (b.status === "Completed")) return a.status === "Completed" ? 1 : -1;
+    return (a.due_date || "9999").localeCompare(b.due_date || "9999");
+  });
+  const loggedThisMonth = activePillarId ? hasLogThisMonth(activePillarId) : false;
+  const monthLabel = today ? new Date(today + "T00:00:00").toLocaleDateString("en-GB", { month: "long", year: "numeric" }) : "";
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto pb-10">
@@ -600,16 +744,36 @@ export default function FlagshipPage() {
                </div>
 
                <h3 className="text-sm font-semibold text-white uppercase tracking-wide mb-3 flex items-center gap-2"><ListChecks size={16}/> Action Steps</h3>
-               <div className="space-y-2 mb-6">
+               <div className="space-y-3 mb-6">
                  {initiativeActions.length === 0 && <p className="text-sm text-slate-500 italic">No actions generated.</p>}
-                 {initiativeActions.map(action => (
-                   <div key={action.id} onClick={() => activeInitiative.status !== "Verified" && toggleAction(action.id, action.completed)} className={`p-3 rounded-lg border flex items-center gap-3 transition-colors ${action.completed ? "bg-slate-950 border-slate-800 opacity-50" : "bg-slate-800 border-slate-700"} ${activeInitiative.status !== "Verified" ? "cursor-pointer hover:border-blue-500" : "cursor-default"}`}>
-                     <div className={`w-5 h-5 rounded border flex items-center justify-center ${action.completed ? "bg-emerald-500 border-emerald-500" : "border-slate-500"}`}>
-                        {action.completed && <CheckCircle2 size={14} className="text-white"/>}
+                 {initiativeActions.map(action => {
+                   const proofs = actionEvidence.filter(p => p.action_id === action.id);
+                   const locked = activeInitiative.status === "Verified";
+                   return (
+                     <div key={action.id} className="space-y-1.5">
+                       <div onClick={() => !locked && toggleAction(action.id, action.completed)} className={`p-3 rounded-lg border flex items-center gap-3 transition-colors ${action.completed ? "bg-slate-950 border-slate-800 opacity-50" : "bg-slate-800 border-slate-700"} ${!locked ? "cursor-pointer hover:border-blue-500" : "cursor-default"}`}>
+                         <div className={`w-5 h-5 rounded border flex items-center justify-center ${action.completed ? "bg-emerald-500 border-emerald-500" : "border-slate-500"}`}>
+                            {action.completed && <CheckCircle2 size={14} className="text-white"/>}
+                         </div>
+                         <span className={`text-sm ${action.completed ? "line-through text-slate-400" : "text-white"}`}>{action.title}</span>
+                       </div>
+                       <div className="ml-8 flex flex-wrap items-center gap-2">
+                         {proofs.map((p, i) => (
+                           <span key={p.id} className="inline-flex items-center gap-1.5 rounded bg-slate-950 border border-slate-800 px-2 py-1 text-[11px]">
+                             <a href={p.file_url} target="_blank" rel="noreferrer" className="text-blue-400 hover:underline flex items-center gap-1"><LinkIcon size={10}/> Proof {i + 1}</a>
+                             {(!locked || canOverride) && (
+                               <button onClick={() => handleDeleteProof(p.id)} title="Remove proof" className="text-red-400 hover:text-red-300"><Trash2 size={11}/></button>
+                             )}
+                           </span>
+                         ))}
+                         {proofs.length === 0 && <span className="text-[11px] text-slate-500 italic">No proof yet</span>}
+                         {!locked && (
+                           <button onClick={() => { setProofActionId(action.id); setProofUrl(""); }} className="text-[11px] text-blue-400 hover:text-blue-300 flex items-center gap-1"><Plus size={11}/> Add proof</button>
+                         )}
+                       </div>
                      </div>
-                     <span className={`text-sm ${action.completed ? "line-through text-slate-400" : "text-white"}`}>{action.title}</span>
-                   </div>
-                 ))}
+                   );
+                 })}
                </div>
 
                <div className="p-4 bg-emerald-950/20 border border-emerald-900/50 rounded-lg flex flex-col md:flex-row justify-between items-start md:items-center gap-4 relative">
@@ -635,6 +799,10 @@ export default function FlagshipPage() {
                    {activeInitiative.evidence_url && activeInitiative.status !== "Verified" && isManager && (
                      <button onClick={() => handleApproveInitiative(activeInitiative.id)} className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium rounded-lg flex items-center gap-2 shadow-lg"><ShieldCheck size={14}/> Manager Sign-off</button>
                    )}
+
+                   {activeInitiative.status === "Verified" && canOverride && (
+                     <button onClick={() => handleUnverifyInitiative(activeInitiative.id)} className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white text-sm font-medium rounded-lg">Unverify</button>
+                   )}
                  </div>
                </div>
             </div>
@@ -651,49 +819,132 @@ export default function FlagshipPage() {
                   </thead>
                   <tbody className="divide-y divide-slate-800">
                     {pillarLogs.length === 0 && <tr><td colSpan={5} className="px-4 py-8 text-center text-slate-500 italic">No logs recorded yet.</td></tr>}
-                    {pillarLogs.map(log => (
-                      <tr key={log.id} className="hover:bg-slate-950/50">
-                        <td className="px-4 py-3 text-slate-300">{new Date(log.period_start).toLocaleDateString()}</td>
-                        <td className="px-4 py-3 text-white font-medium">{log.raw_quantity.toLocaleString()} <span className="text-xs text-slate-500">{activePillar?.default_unit}</span></td>
-                        <td className="px-4 py-3 text-emerald-400 font-bold">{log.calculated_co2e.toLocaleString(undefined, { maximumFractionDigits: 1 })}</td>
-                        <td className="px-4 py-3">{log.verification_status === "Verified" ? <span className="text-[11px] font-medium text-emerald-400 flex items-center gap-1"><CheckCircle2 size={12}/> Verified</span> : <span className="text-[11px] font-medium text-amber-400 flex items-center gap-1"><AlertTriangle size={12}/> Pending</span>}</td>
-                        <td className="px-4 py-3 text-right">
-                          {log.verification_status !== "Verified" ? (
-                            <div className="flex items-center justify-end gap-2">
-                              <button onClick={() => openLogModal(log)} className="text-xs font-semibold text-slate-400 hover:text-white flex items-center gap-1"><Pencil size={12}/> Edit</button>
-                              <button onClick={() => handleDeleteLog(log.id)} className="text-xs font-semibold text-red-400 hover:text-red-300 flex items-center gap-1"><Trash2 size={12}/> Del</button>
-                              <button onClick={() => setEvidenceLogId(log.id)} className="text-xs font-semibold text-blue-400 hover:text-blue-300 flex items-center gap-1"><Upload size={12}/> Verify</button>
-                            </div>
-                          ) : <span className="text-xs text-slate-500 italic">Locked</span>}
-                        </td>
-                      </tr>
-                    ))}
+                    {pillarLogs.map(log => {
+                      const logFiles = logEvidence.filter(e => e.log_id === log.id);
+                      return (
+                        <tr key={log.id} className="hover:bg-slate-950/50">
+                          <td className="px-4 py-3 text-slate-300">{new Date(log.period_start).toLocaleDateString()}</td>
+                          <td className="px-4 py-3 text-white font-medium">{log.raw_quantity.toLocaleString()} <span className="text-xs text-slate-500">{activePillar?.default_unit}</span></td>
+                          <td className="px-4 py-3 text-emerald-400 font-bold">{log.calculated_co2e.toLocaleString(undefined, { maximumFractionDigits: 1 })}</td>
+                          <td className="px-4 py-3">{log.verification_status === "Verified" ? <span className="text-[11px] font-medium text-emerald-400 flex items-center gap-1"><CheckCircle2 size={12}/> Verified</span> : <span className="text-[11px] font-medium text-amber-400 flex items-center gap-1"><AlertTriangle size={12}/> Pending</span>}</td>
+                          <td className="px-4 py-3 text-right">
+                            {log.verification_status !== "Verified" ? (
+                              <div className="flex items-center justify-end gap-2">
+                                <button onClick={() => openLogModal(log)} className="text-xs font-semibold text-slate-400 hover:text-white flex items-center gap-1"><Pencil size={12}/> Edit</button>
+                                <button onClick={() => handleDeleteLog(log.id)} className="text-xs font-semibold text-red-400 hover:text-red-300 flex items-center gap-1"><Trash2 size={12}/> Del</button>
+                                <button onClick={() => setEvidenceLogId(log.id)} className="text-xs font-semibold text-blue-400 hover:text-blue-300 flex items-center gap-1"><Upload size={12}/> Verify</button>
+                              </div>
+                            ) : (
+                              <div className="flex items-center justify-end gap-3">
+                                {logFiles.length === 0 && <span className="text-xs text-slate-500 italic">No link saved</span>}
+                                {logFiles.map((f, i) => (
+                                  <a key={f.id} href={f.file_url} target="_blank" rel="noreferrer" className="text-xs font-semibold text-blue-400 hover:underline flex items-center gap-1">
+                                    <ExternalLink size={12}/> Evidence{i > 0 ? ` ${i + 1}` : ""}
+                                  </a>
+                                ))}
+                                {canOverride ? (
+                                  <button onClick={() => handleUnverifyLog(log.id)} className="text-xs font-semibold text-amber-400 hover:text-amber-300">Unverify</button>
+                                ) : (
+                                  <span className="text-[10px] text-slate-600 italic">Locked</span>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
             </div>
           )}
 
-          {/* ESG REMINDERS */}
+          {/* ESG REMINDERS & TRACKING */}
           <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-6">
-             <h2 className="text-sm font-semibold text-white uppercase tracking-wide mb-4 flex items-center gap-2"><Settings size={16}/> ESG Reminders & Tracking</h2>
-             <div className="space-y-2">
-                {pillarTasks.length === 0 && <p className="text-xs text-slate-500 italic">No active reminders for this pillar.</p>}
-                {pillarTasks.map(task => (
-                   <div key={task.id} onClick={() => toggleEsgTask(task.id, task.status)} className={`p-3 rounded-lg border flex items-center gap-3 cursor-pointer ${task.status === "Completed" ? "bg-slate-950 border-slate-800 opacity-50" : "bg-slate-800 border-slate-700 hover:border-blue-500"}`}>
-                     <div className={`w-5 h-5 rounded border flex items-center justify-center ${task.status === "Completed" ? "bg-emerald-500 border-emerald-500" : "border-slate-500"}`}>
-                        {task.status === "Completed" && <CheckCircle2 size={14} className="text-white"/>}
-                     </div>
-                     <div>
-                       <p className={`text-sm ${task.status === "Completed" ? "line-through text-slate-400" : "text-white"}`}>{task.title}</p>
-                       <p className="text-[10px] text-slate-500 mt-0.5">{task.description}</p>
-                     </div>
-                   </div>
-                ))}
-             </div>
+            <div className="flex justify-between items-center mb-4">
+              <h2 className="text-sm font-semibold text-white uppercase tracking-wide flex items-center gap-2"><Settings size={16}/> ESG Reminders & Tracking</h2>
+              <button onClick={() => { setReminderForm({ title: "", description: "", due_date: "", recurrence: "none" }); setIsReminderModalOpen(true); }} className="text-xs text-blue-400 hover:text-blue-300 flex items-center gap-1"><PlusCircle size={14}/> Add reminder</button>
+            </div>
+
+            {/* Data logging status for this pillar */}
+            <div className={`mb-4 p-3 rounded-lg border flex items-center justify-between gap-3 ${loggedThisMonth ? "bg-emerald-950/20 border-emerald-900/50" : "bg-amber-950/20 border-amber-900/50"}`}>
+              <div className="flex items-center gap-2 text-xs">
+                {loggedThisMonth ? <CheckCircle2 size={14} className="text-emerald-400"/> : <AlertTriangle size={14} className="text-amber-400"/>}
+                <span className={loggedThisMonth ? "text-emerald-200" : "text-amber-200"}>
+                  {loggedThisMonth
+                    ? `${activePillar?.name} is logged for ${monthLabel}.`
+                    : `No ${activePillar?.name} log yet for ${monthLabel}.`}
+                </span>
+              </div>
+              {!loggedThisMonth && (
+                <button onClick={() => openLogModal()} className="text-xs font-semibold text-amber-300 hover:text-amber-200 flex items-center gap-1 shrink-0"><Plus size={12}/> Log data</button>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              {sortedTasks.length === 0 && <p className="text-xs text-slate-500 italic">No reminders for this pillar yet. Add one, for example &quot;Log monthly electricity bill&quot; set to repeat monthly.</p>}
+              {sortedTasks.map(task => {
+                const done = task.status === "Completed";
+                const due = task.due_date ? task.due_date.slice(0, 10) : null;
+                const d = due && today ? daysUntil(due, today) : null;
+                const rec = task.recurrence && task.recurrence !== "none" ? task.recurrence : null;
+                let badge: { text: string; cls: string } | null = null;
+                if (!done && due && d !== null) {
+                  if (d < 0) badge = { text: `Overdue ${-d}d`, cls: "bg-red-500/15 text-red-300" };
+                  else if (d <= 7) badge = { text: d === 0 ? "Due today" : `Due in ${d}d`, cls: "bg-amber-500/15 text-amber-300" };
+                  else badge = { text: new Date(due + "T00:00:00").toLocaleDateString("en-GB", { day: "numeric", month: "short" }), cls: "bg-slate-800 text-slate-400" };
+                }
+                return (
+                  <div key={task.id} onClick={() => toggleEsgTask(task)} className={`p-3 rounded-lg border flex items-center gap-3 cursor-pointer ${done ? "bg-slate-950 border-slate-800 opacity-50" : "bg-slate-800 border-slate-700 hover:border-blue-500"}`}>
+                    <div className={`w-5 h-5 rounded border flex items-center justify-center shrink-0 ${done ? "bg-emerald-500 border-emerald-500" : "border-slate-500"}`}>
+                      {done && <CheckCircle2 size={14} className="text-white"/>}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <p className={`text-sm ${done ? "line-through text-slate-400" : "text-white"}`}>{task.title}</p>
+                      {task.description && <p className="text-[10px] text-slate-500 mt-0.5">{task.description}</p>}
+                      <div className="flex flex-wrap items-center gap-2 mt-1">
+                        {rec && <span className="text-[10px] text-slate-400 flex items-center gap-1"><Repeat size={10}/> Repeats {rec}</span>}
+                        {task.last_completed_at && <span className="text-[10px] text-slate-500">Last done {new Date(task.last_completed_at).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}</span>}
+                      </div>
+                    </div>
+                    {badge && <span className={`text-[10px] font-medium px-2 py-0.5 rounded-full shrink-0 ${badge.cls}`}>{badge.text}</span>}
+                    <button onClick={(e) => { e.stopPropagation(); handleDeleteReminder(task.id); }} className="text-slate-500 hover:text-red-400 p-1 shrink-0" title="Delete reminder"><Trash2 size={13}/></button>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         </div>
       </div>
+
+      {/* REMINDER MODAL */}
+      {isReminderModalOpen && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md p-6">
+            <div className="flex justify-between items-center mb-4">
+              <h2 className="text-lg font-semibold text-white">Add reminder · {activePillar?.name}</h2>
+              <button onClick={() => setIsReminderModalOpen(false)} className="text-slate-400 hover:text-white"><X size={20}/></button>
+            </div>
+            <form onSubmit={handleSaveReminder} className="space-y-4">
+              <div><label className="block text-xs text-slate-400 mb-1">Reminder *</label><input type="text" required value={reminderForm.title} onChange={e => setReminderForm({...reminderForm, title: e.target.value})} className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2 text-white" placeholder="e.g., Log monthly KPLC electricity bill" /></div>
+              <div><label className="block text-xs text-slate-400 mb-1">Details</label><input type="text" value={reminderForm.description} onChange={e => setReminderForm({...reminderForm, description: e.target.value})} className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2 text-white" placeholder="Optional note" /></div>
+              <div className="grid grid-cols-2 gap-3">
+                <div><label className="block text-xs text-slate-400 mb-1">Next due date</label><input type="date" value={reminderForm.due_date} onChange={e => setReminderForm({...reminderForm, due_date: e.target.value})} className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2 text-white" /></div>
+                <div>
+                  <label className="block text-xs text-slate-400 mb-1">Repeats</label>
+                  <select value={reminderForm.recurrence} onChange={e => setReminderForm({...reminderForm, recurrence: e.target.value})} className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2 text-white">
+                    <option value="none">Does not repeat</option>
+                    <option value="monthly">Monthly</option>
+                    <option value="quarterly">Quarterly</option>
+                    <option value="yearly">Yearly</option>
+                  </select>
+                </div>
+              </div>
+              <div className="flex gap-3 pt-2"><button type="button" onClick={() => setIsReminderModalOpen(false)} className="flex-1 py-2.5 bg-slate-800 text-white rounded-lg font-medium">Cancel</button><button type="submit" disabled={savingReminder} className="flex-1 py-2.5 bg-blue-600 text-white rounded-lg font-medium flex justify-center items-center gap-2">{savingReminder ? <Loader2 className="animate-spin" size={18}/> : "Save Reminder"}</button></div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* LOG MODAL */}
       {isLogModalOpen && activePillar && (
@@ -743,6 +994,22 @@ export default function FlagshipPage() {
             <form onSubmit={handleUploadInitEvidence} className="space-y-4">
               <div><label className="block text-xs text-slate-400 mb-1">Evidence Link (Photo, Document URL)</label><input type="url" required value={initEvidenceUrl} onChange={e => setInitEvidenceUrl(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2 text-white" placeholder="https://..." /></div>
               <div className="flex gap-3 pt-2"><button type="button" onClick={() => setInitEvidenceId(null)} className="flex-1 py-2.5 bg-slate-800 text-white rounded-lg font-medium">Cancel</button><button type="submit" disabled={savingInitEvidence} className="flex-1 py-2.5 bg-emerald-600 text-white rounded-lg font-medium flex justify-center items-center gap-2">{savingInitEvidence ? <Loader2 className="animate-spin" size={18}/> : "Save Proof"}</button></div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ACTION STEP PROOF MODAL */}
+      {proofActionId && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md p-6">
+            <div className="flex justify-between items-center mb-4">
+              <h2 className="text-lg font-semibold text-white">Add proof to this step</h2>
+              <button onClick={() => setProofActionId(null)} className="text-slate-400 hover:text-white"><X size={20}/></button>
+            </div>
+            <form onSubmit={handleAddProof} className="space-y-4">
+              <div><label className="block text-xs text-slate-400 mb-1">Proof Link (Photo, Invoice, Document URL)</label><input type="url" required value={proofUrl} onChange={e => setProofUrl(e.target.value)} className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2 text-white" placeholder="https://..." /></div>
+              <div className="flex gap-3 pt-2"><button type="button" onClick={() => setProofActionId(null)} className="flex-1 py-2.5 bg-slate-800 text-white rounded-lg font-medium">Cancel</button><button type="submit" disabled={savingProof} className="flex-1 py-2.5 bg-emerald-600 text-white rounded-lg font-medium flex justify-center items-center gap-2">{savingProof ? <Loader2 className="animate-spin" size={18}/> : "Save Proof"}</button></div>
             </form>
           </div>
         </div>
